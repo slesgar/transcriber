@@ -96,6 +96,42 @@ public enum AXDump {
         return out.joined(separator: "\n")
     }
 
+    /// Inspect web documents individually so the room URL and grid come from the
+    /// same document. A stale tab or a different browser window cannot lend its URL.
+    public static func joinedMeetings(pid: pid_t, hosts: [String]) -> [ActiveMeeting] {
+        guard AXIsProcessTrusted(), !hosts.isEmpty else { return [] }
+        let app = AXUIElementCreateApplication(pid)
+        enableEnhancedAccessibility(app)
+        var remaining = TalkObserver.maxNodes
+        var matches: [ActiveMeeting] = []
+        func visit(_ element: AXUIElement, depth: Int) {
+            guard depth < TalkObserver.maxDepth, remaining > 0 else { return }
+            remaining -= 1
+            if string(element, kAXRoleAttribute as String) == "AXWebArea" {
+                var value: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(element, kAXURLAttribute as CFString, &value) == .success,
+                      let url = value as? URL else { return }
+                let tab = BrowserTab(title: string(element, kAXTitleAttribute as String), url: url.absoluteString)
+                guard BrowserTabs.isWorkMeeting(tab, hosts: hosts) else { return }
+                var lines: [String] = []
+                var count = 0
+                walk(element, depth: 0, out: &lines, visited: &count, maxNodes: remaining, maxDepth: TalkObserver.maxDepth)
+                remaining -= count
+                if let meeting = ActiveMeeting.observed(tabs: [tab], hosts: hosts, dump: lines.joined(separator: "\n")) {
+                    matches.append(meeting)
+                }
+                return
+            }
+            for child in children(of: element, attribute: kAXChildrenAttribute as String) {
+                visit(child, depth: depth + 1)
+            }
+        }
+        for window in children(of: app, attribute: kAXWindowsAttribute as String) {
+            visit(window, depth: 0)
+        }
+        return remaining > 0 ? matches : []
+    }
+
     /// Everything about one node, with every AX call guarded.
     public static func record(of element: AXUIElement) -> AXNodeRecord {
         var r = AXNodeRecord()

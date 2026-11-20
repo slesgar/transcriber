@@ -14,4 +14,5 @@
 <key>NSMicrophoneUsageDescription</key><string>Транскрибатор пишет вашу речь на встречах.</string>
 <key>NSAppleEventsUsageDescription</key><string>Транскрибатор спрашивает у браузера название встречи в открытой вкладке.</string>
 <key>NSAudioCaptureUsageDescription</key><string>Транскрибатор пишет речь собеседников из Толка и Zoom.</string>
+<key>NSCalendarsFullAccessUsageDescription</key><string>Показать плановую длительность текущей встречи из календаря Mac.</string>
 </dict></plist>

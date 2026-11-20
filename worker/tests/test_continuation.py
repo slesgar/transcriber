@@ -168,3 +168,20 @@ def test_chain_stops_at_a_private_part(vault, tmp_path):
     meta = json.loads((prev.dir / "meta.json").read_text()); meta["private"] = True
     (prev.dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False))
     assert [p.meta.id for p in chain(cfg, new)] == ["2026-09-15-1430"]
+
+
+def test_reconnected_room_can_be_renamed_but_adjacent_other_room_is_separate(tmp_path):
+    cfg = Config(sessions_dir=tmp_path / "sessions", continue_gap_min=20)
+    prev = _part(cfg.sessions_dir, "part-a", T0 - timedelta(minutes=5), 4)
+    data = json.loads((prev.dir / "meta.json").read_text())
+    (prev.dir / "meta.json").write_text(json.dumps(dict(data, room_key="room-a")))
+    new = _part(cfg.sessions_dir, "part-b", T0, 1, status="recording")
+    new.meta.room_key = "room-b"
+    assert find_previous(cfg, new) is None
+    new.meta.room_key = "room-a"
+    new.meta.title = "Renamed"
+    assert find_previous(cfg, new).meta.id == prev.meta.id
+    middle = _part(cfg.sessions_dir, "middle", T0 - timedelta(seconds=30), 0)
+    data = json.loads((middle.dir / "meta.json").read_text())
+    (middle.dir / "meta.json").write_text(json.dumps(dict(data, room_key="room-b")))
+    assert find_previous(cfg, new) is None

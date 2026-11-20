@@ -5,7 +5,9 @@ import Foundation
 public struct MeetingInfo: Equatable {
     public var title: String
     public var participants: [String]
-    public init(title: String = "", participants: [String] = []) {
+    public var roomKey: String?
+    public init(title: String = "", participants: [String] = [], roomKey: String? = nil) {
+        self.roomKey = roomKey
         self.title = title
         self.participants = participants
     }

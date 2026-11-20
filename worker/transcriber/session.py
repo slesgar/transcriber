@@ -21,6 +21,8 @@ class Meta:
     participants: list[str] = field(default_factory=list)
     private: bool = False      # приложение пометило запись приватной: приватная запись в рабочий вольт не идёт
 
+    room_key: str | None = None
+
     @classmethod
     def from_dict(cls, d: dict) -> "Meta":
         started = datetime.fromisoformat(d["started_at"])
@@ -28,7 +30,7 @@ class Meta:
             started = started.astimezone()
         return cls(id=d["id"], started_at=started, app=d.get("app", "manual"),
                    title=d.get("title", "") or "", participants=list(d.get("participants") or []),
-                   private=bool(d.get("private", False)))
+                   private=bool(d.get("private", False)), room_key=d.get("room_key"))
 
 
 @dataclass

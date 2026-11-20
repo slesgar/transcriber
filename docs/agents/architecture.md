@@ -47,7 +47,7 @@
 
 ## Тесты
 
-- Воркер: `cd worker && uv run pytest -q --ignore=tests/test_real_models.py`; `conftest.py` — `FakeAsr`, `FakeEmbedder`, `make_session`, фикстуры `vault`, `private_dir`, автоподмена `DATA_DIR` на tmp. Темы: `test_config`, `test_firstrun`, `test_pipeline`, `test_talk`, `test_voices`, `test_owner`, `test_vault`, `test_cli`, `test_bench`, `test_bench_diar`, `test_bench_ref`, `test_judge`, `test_continuation`, `test_daemon_memory`, `test_echo`/`test_aec`, `test_quality`, `test_asr`, `test_blocks`, `test_vad`, `test_speakers`, `test_session`, `test_pcm`, `test_models` (загрузка моделей), `test_install_scripts` (префикс меток: `install.env`, предупреждение о чужом агенте, экранирование в шаблонах), `test_real_models` (живые модели, в обычный прогон не входит).
+- Воркер: `cd worker && uv run pytest -q --ignore=tests/test_real_models.py`; `worker/tests/conftest.py` — `FakeAsr`, `FakeEmbedder`, `make_session`, фикстуры `vault`, `private_dir`, автоподмена `DATA_DIR` на tmp. Темы: `test_config`, `test_firstrun`, `test_pipeline`, `test_talk`, `test_voices`, `test_owner`, `test_vault`, `test_cli`, `test_bench`, `test_bench_diar`, `test_bench_ref`, `test_judge`, `test_continuation`, `test_daemon_memory`, `test_echo`/`test_aec`, `test_quality`, `test_asr`, `test_blocks`, `test_vad`, `test_speakers`, `test_session`, `test_pcm`, `test_models` (загрузка моделей), `test_install_scripts` (префикс меток: `install.env`, предупреждение о чужом агенте, экранирование в шаблонах), `test_real_models` (живые модели, в обычный прогон не входит).
 - Приложение: `cd app && swift test` (swift-testing, XCTest недоступен); настройки — `SettingsTests`, `SettingsSectionsTests`, агент — `AgentRunnerTests` (`cat`/`sleep` вместо агентов), чат встречи — `MeetingChatTests`, разметка ответа — `MarkdownBlocksTests`; воркер — `test_agent_qa`. `Fixtures/talk-grid.txt` — AX-дамп сетки Толка с вымышленными именами.
 
 ## Куда идти по задаче
@@ -71,3 +71,6 @@
 ## Правила для ревью
 
 Никаких реальных имён, хостов компании, расписаний в репо — только вымышленные из плана. Секреты только в `.env` каталога данных. Тесты не читают рабочий каталог данных. Код по-английски, комментарии по-русски.
+
+- Определение активной рабочей встречи — `ActiveMeeting.swift`, `AXDump.joinedMeetings`, `AppDelegate.checkMeetingPresence`. Связь записи с комнатой — поле `room_key` метаданных сессии и `continuation.py`. Сценарии двух комнат и переподключения — `ActiveMeetingTests.swift`, `test_continuation.py`.
+- Длительность по календарю Mac — `MeetingCalendar.swift` (EventKit, доступ по действию пользователя из меню кружка).

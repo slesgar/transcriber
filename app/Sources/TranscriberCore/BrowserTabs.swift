@@ -122,7 +122,8 @@ public enum BrowserTabs {
     /// Pure half of `meetingTabState(forBrowser:)`, split out so it can be tested on synthetic
     /// tabs without going through AppleScript.
     static func meetingTabState(in tabs: [BrowserTab], hosts: [String]) -> MeetingTabState {
-        guard let tab = pickMeeting(tabs, hosts: hosts) else { return .none }
+        let rooms = tabs.filter { isMeeting($0, hosts: hosts) }
+        guard let tab = rooms.first, Set(rooms.map(\.url)).count == 1 else { return .none }
         let title = cleanTitle(tab.title)
         if isPlaceholder(title) { return .placeholder }
         return .ready(MeetingInfo(title: title, participants: []))

@@ -26,6 +26,7 @@ final class SessionController {
     /// When the running session started and what it is called — the floating button's menu shows
     /// both. A private session keeps no title, exactly as everywhere else.
     private(set) var currentStartedAt: Date?
+    private(set) var currentRoom: String?
     private(set) var currentTitle: String?
     /// Bundle-ID prefix the running session was started for. The AX reconnaissance needs it to
     /// find the app whose tree to sample, and only the session knows which app the recording
@@ -113,7 +114,7 @@ final class SessionController {
         var created: SessionDir?
         do {
             let dir = try store.create(app: app, title: info.title, participants: info.participants,
-                                       private: isPrivate)
+                                       private: isPrivate, roomKey: info.roomKey)
             created = dir
             // Everything the capture queue reads is in place before the first chunk can arrive.
             micWriter = try PcmWriter(url: dir.micURL)
@@ -129,6 +130,7 @@ final class SessionController {
             power.acquire()
             currentIsPrivate = isPrivate
             currentStartedAt = now
+            currentRoom = info.roomKey
             currentTitle = isPrivate || info.title.isEmpty ? nil : info.title
             currentApp = app
             forcePrivateNext = false   // the override is spent only once the session really exists
@@ -146,6 +148,52 @@ final class SessionController {
             state = .idle
             onStateChange?(state)
             onError?("Не удалось начать запись: \(error)")
+        }
+    }
+
+    func bindRoom(_ key: String) {
+        guard currentRoom == nil, let current, !currentIsPrivate else { return }
+        do {
+            let data = try Data(contentsOf: current.metaURL)   // leak-ok: Foundation API Data(contentsOf:)
+            guard var meta = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            meta["room_key"] = key
+            try JSONSerialization.data(withJSONObject: meta).write(to: current.metaURL, options: .atomic)
+            currentRoom = key
+        } catch { log.warn("could not attach room to recording") }
+    }
+
+    /// Prepare both destinations before switching the running audio callback.
+    func switchMeeting(app: String, info: MeetingInfo) -> Bool {
+        guard let old = current, let capture, !currentIsPrivate,
+              !wouldBePrivate(app: app, workContext: true) else { return false }
+        var prepared: SessionDir?
+        do {
+            let dir = try store.create(app: app, title: info.title, participants: info.participants, roomKey: info.roomKey)
+            prepared = dir
+            let mic = try PcmWriter(url: dir.micURL)
+            let sys = try PcmWriter(url: dir.sysURL)
+            capture.atChunkBoundary {
+                if let mixer = micMixer { micWriter?.write(mixer.finish()) }
+                if let mixer = sysMixer { sysWriter?.write(mixer.finish()) }
+                micWriter?.close()
+                sysWriter?.close()
+                micMixer = nil
+                sysMixer = nil
+                micWriter = mic
+                sysWriter = sys
+            }
+            currentRoom = info.roomKey
+            currentTitle = info.title
+            currentStartedAt = Date()
+            lastVoiceAt = Date()
+            state = .recording(dir)
+            onStateChange?(state)
+            do { try old.requestStop() } catch { onError?("Не удалось завершить предыдущую запись") }
+            return true
+        } catch {
+            if let prepared { discardIfEmpty(prepared) }
+            onError?("Не удалось переключить запись на новую встречу")
+            return false
         }
     }
 

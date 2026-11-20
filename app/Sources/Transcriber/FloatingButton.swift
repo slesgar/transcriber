@@ -6,6 +6,7 @@ import TranscriberCore
 /// stop, get the button out of the way. A right click (or ctrl-click) pops up the same actions as
 /// a menu, together with how long the recording has been running.
 final class FloatingButton {
+    private let calendar = MeetingCalendar()
     private var panel: NSPanel?
     private let transcript = TranscriptWindow()
     private var session: SessionDir?
@@ -24,6 +25,7 @@ final class FloatingButton {
     /// glance at the button is enough to know where this recording is going.
     func show(private isPrivate: Bool = false, title: String? = nil, startedAt: Date? = nil,
               session: SessionDir? = nil) {
+        if session != self.session { peopleSummary = ""; panel?.contentView?.toolTip = nil }
         self.title = title
         self.startedAt = startedAt
         self.isPrivate = isPrivate
@@ -69,6 +71,13 @@ final class FloatingButton {
         session = nil
     }
 
+    private var peopleSummary = ""
+    func updatePeople(_ present: [String], spoken: [String]) {
+        peopleSummary = ["Сейчас в звонке · " + present.joined(separator: ", "),
+                         "Говорили · " + spoken.joined(separator: ", ")].joined(separator: "\n")
+        panel?.contentView?.toolTip = [title, peopleSummary].compactMap { $0 }.joined(separator: "\n")
+    }
+
     private func toggleTranscript() {
         if transcript.isVisible {
             transcript.close()
@@ -76,6 +85,11 @@ final class FloatingButton {
         }
         guard let session else { return }
         transcript.show(session: session, title: title, startedAt: startedAt, near: panel?.frame, private: isPrivate)
+    }
+
+    @objc private func showCalendar() {
+        guard !isPrivate, let title, let startedAt else { return }
+        calendar.showDuration(for: title, at: startedAt)
     }
 
     private func popUpMenu(on view: NSView) {
@@ -88,6 +102,16 @@ final class FloatingButton {
             let name = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             name.isEnabled = false
             menu.addItem(name)
+        }
+        for row in peopleSummary.split(separator: "\n") {
+            let item = NSMenuItem(title: String(row), action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        }
+        if !isPrivate, title != nil {
+            let item = NSMenuItem(title: "Длительность по календарю…", action: #selector(showCalendar), keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
         }
         menu.addItem(.separator())
         let showText: (() -> Void)? = session == nil ? nil : { [weak self] in self?.toggleTranscript() }
