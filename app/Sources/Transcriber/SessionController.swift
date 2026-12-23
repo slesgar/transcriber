@@ -18,6 +18,8 @@ final class SessionController {
 
     private(set) var state: State = .idle
     var onStateChange: ((State) -> Void)?
+    var beforeCapture: (() -> Void)?
+    var onPublicStop: ((SessionDir) -> Void)?
     var onError: ((String) -> Void)?
 
     /// True while the running session is private: the note lives outside the vault, so the UI has
@@ -105,6 +107,7 @@ final class SessionController {
     func start(app: String, info providedInfo: MeetingInfo? = nil, workContext: Bool = false,
                now: Date = Date()) {
         guard case .idle = state else { return }
+        beforeCapture?()
         let isPrivate = wouldBePrivate(app: app, now: now, workContext: workContext)
         // A private session carries no title: the name of a private call has no business in a
         // file name, a log line or the menu — and the worker names the file by time alone.
@@ -151,6 +154,7 @@ final class SessionController {
 
     func stop(reason: StopReason) {
         guard case .recording(let dir) = state else { return }
+        let reviewable = !currentIsPrivate && reason != .quit && reason != .sigterm
         capture?.stop()   // returns only after the capture queue has drained: mixers/writers are ours again
         if let m = micMixer { micWriter?.write(m.finish()) }
         if let s = sysMixer { sysWriter?.write(s.finish()) }
@@ -166,6 +170,7 @@ final class SessionController {
         log.info("session \(dir.id) stopped (\(reason.rawValue)); mic \(micSamples) samples")
         verifyCaptureReleased()
         onStateChange?(state)
+        if reviewable { onPublicStop?(dir) }
     }
 
     /// Called from the AppDelegate tick and on wake. The tap dies silently when the aggregate

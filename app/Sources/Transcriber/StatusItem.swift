@@ -14,6 +14,10 @@ final class StatusItem {
     /// What the status line says when no transient hint is shown; `setHint(nil)` returns to it.
     private var baseStatus = "Ожидание встречи"
 
+    private let voices = NSMenuItem(title: "Проверить голоса…", action: #selector(reviewAction), keyEquivalent: "")
+    private let offers = NSMenuItem(title: "Предлагать проверку после встречи", action: #selector(offersAction), keyEquivalent: "")
+    var onReview: (() -> Void)?
+    var onOffers: (() -> Void)?
     var onToggle: (() -> Void)?
     var onOpenNote: (() -> Void)?
     var onShowButton: (() -> Void)?
@@ -29,6 +33,9 @@ final class StatusItem {
         menu.addItem(.separator())
         for m in [toggle, privateNext, openNote, showButton] { m.target = self; menu.addItem(m) }
         showButton.isHidden = true
+        menu.addItem(.separator())
+        for m in [voices, offers] { m.target = self; menu.addItem(m) }
+        menu.addItem(.separator())
         let settings = NSMenuItem(title: "Настройки…", action: #selector(openSettingsAction), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)
@@ -61,6 +68,7 @@ final class StatusItem {
         statusLine.title = baseStatus
         toggle.title = recording ? "Остановить запись" : "Начать запись"
         openNote.isEnabled = recording
+        voices.isEnabled = !recording
         if !recording { showButton.isHidden = true }
     }
 
@@ -100,6 +108,13 @@ final class StatusItem {
         item.button?.title = ""
     }
 
+    func setOffers(_ enabled: Bool) { offers.state = enabled ? .on : .off }
+    func setVoiceLoading(_ loading: Bool) {
+        voices.title = loading ? "Подбираю фрагменты…" : "Проверить голоса…"
+        voices.isEnabled = !loading && !openNote.isEnabled
+    }
+    @objc private func reviewAction() { onReview?() }
+    @objc private func offersAction() { onOffers?() }
     @objc private func toggleAction() { onToggle?() }
     @objc private func privateNextAction() { onTogglePrivateNext?() }
     @objc private func openNoteAction() { onOpenNote?() }
