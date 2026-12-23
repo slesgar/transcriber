@@ -274,3 +274,12 @@ def test_write_raw_collects_mic_guests_in_first_appearance_order(vault):
                         Rec("mic", 7.0, 8.0, "Ещё.", "Speaker 3", None)])
     s = Session(vault / "s", meta(), st)
     assert "На микрофоне кроме владельца: Speaker 3, Ксения." in write_raw(cfg, s, status_text="x").read_text()
+
+
+def test_mixed_speech_keeps_text_and_does_not_count_as_a_person():
+    records = [Rec("sys", 0, 4, "один", "Лира", 0),
+               Rec("sys", 4, 8, "два", "Несколько голосов", 1)]
+    text = render_raw(meta(), records, n_speakers=2, status_text="готово")
+    assert "Несколько голосов: два" in text
+    assert "Говорящих на канале собеседников: 2" not in text
+    assert "Точное число собеседников не определено" in text

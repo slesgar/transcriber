@@ -9,9 +9,10 @@ public struct VoiceCard: Equatable {
     public let choices: [String]
     public let text: String
     public let live: Bool
+    public let possibleMix: Bool
 
     public init(session: SessionDir, start: Double, end: Double, title: String,
-                proposed: String?, choices: [String], text: String, live: Bool = false) {
+                proposed: String?, choices: [String], text: String, live: Bool = false, possibleMix: Bool = false) {
         self.session = session
         self.start = start
         self.end = end
@@ -20,11 +21,12 @@ public struct VoiceCard: Equatable {
         self.choices = choices
         self.text = text
         self.live = live
+        self.possibleMix = possibleMix
     }
 }
 
 public enum VoiceAnswer: Equatable {
-    case correct, wrong, skip, named(String)
+    case correct, wrong, skip, mixed, named(String)
 }
 
 public enum VoiceReview {
@@ -62,11 +64,12 @@ public enum VoiceReview {
         let start, end: Double
         let speaker: String
         let text, talk: String?
+        let possible_mix, voice_uncertain: Bool?
         let emb: Int?
     }
 
     private struct Decision: Codable {
-        enum Verdict: String, Codable { case correct, wrong, skip, named }
+        enum Verdict: String, Codable { case correct, wrong, skip, mixed, named }
         let session: String
         let start, end: Double
         let emb: Int
@@ -90,14 +93,35 @@ public enum VoiceReview {
 
     private static func name(_ raw: String?) -> String? {
         guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !value.isEmpty, value != "Me",
+              !value.isEmpty, value != "Me", value != "Несколько голосов", value != "Голос не определён",
               value.range(of: #"^Speaker\s+\d+$"#, options: .regularExpression) == nil else { return nil }
         return value
     }
 
+    // Короткая перебивка может не иметь своего отпечатка. Убираем также
+    // пересекающиеся карточки, оставляя реплики с общей границей.
+    private static func uncertainIndices(_ records: [Record]) -> Set<Int> {
+        let unsafe = records.filter { $0.channel == "sys" && $0.voice_uncertain == true }
+        guard !unsafe.isEmpty else { return [] }
+        var excluded = Set(unsafe.compactMap(\.emb))
+        let spans = unsafe.filter { $0.end > $0.start }.sorted { $0.start < $1.start }
+        var i = 0
+        for row in records.sorted(by: { $0.start < $1.start }) {
+            guard row.channel == "sys", let emb = row.emb else { continue }
+            while i < spans.count && spans[i].end <= row.start { i += 1 }
+            if i == spans.count { break }
+            if spans[i].start < row.end { excluded.insert(emb) }
+        }
+        return excluded
+    }
+
     private static func candidates(_ session: SessionDir, meta: Meta, state: State,
                                    samples: Int, live: Bool) -> [Candidate] {
-        let records = state.records.filter { $0.channel == "sys" && $0.speaker != "Me" }
+        let excluded = uncertainIndices(state.records)
+        let records = state.records.filter {
+            $0.channel == "sys" && $0.speaker != "Me" && $0.voice_uncertain != true &&
+            !excluded.contains($0.emb ?? -1)
+        }
         let names = (meta.participants ?? []) + records.flatMap { [$0.speaker, $0.talk] }.compactMap { $0 }
         let choices = Set(names.compactMap(name)).sorted()
         let title = meta.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -112,20 +136,19 @@ public enum VoiceReview {
             let conflict = proposed != nil && talk != nil && proposed != talk
             let card = VoiceCard(session: session, start: record.start, end: record.end,
                                  title: title.isEmpty ? session.id : title,
-                                 proposed: proposed, choices: choices, text: text, live: live)
+                                 proposed: proposed, choices: choices, text: text, live: live,
+                                 possibleMix: record.possible_mix == true)
             return Candidate(card: card, emb: emb, cluster: state.speaker_of_emb[emb],
                              priority: conflict ? 0 : proposed == nil ? 1 : 2)
         }
     }
 
-    private static func select(_ candidates: [Candidate], live: Bool) -> [Candidate] {
-        // Выбираем один отрывок на голос. Ответы отфильтруем позже, чтобы очередь не пополнялась.
-        var seen = Set<Int>()
-        let ordered = candidates.sorted {
+    private static func ordered(_ candidates: [Candidate], live: Bool) -> [Candidate] {
+        candidates.sorted {
+            if $0.card.possibleMix != $1.card.possibleMix { return !$0.card.possibleMix }
             if live { return $0.card.start > $1.card.start }
             return ($0.priority, $0.card.start) < ($1.priority, $1.card.start)
         }
-        return Array(ordered.filter { seen.insert($0.cluster).inserted }.prefix(3))
     }
 
     private static func reviewURL(_ session: SessionDir) -> URL {
@@ -180,12 +203,41 @@ public enum VoiceReview {
             }
         }
 
-        func current(_ card: VoiceCard) throws -> Candidate {
+        func overlapsMix(_ card: VoiceCard) -> Bool {
+            decisions.contains {
+                $0.verdict == .mixed && $0.session == card.session.id && $0.start < card.end && $0.end > card.start
+            }
+        }
+
+        // Сохраняем исходную тройку голосов. Только смешанный отрывок заменяем другим
+        // из той же группы. Обычный ответ или пропуск не пополняет очередь.
+        func selected(live: Bool) -> [Candidate] {
+            let ranked = ordered(items, live: live)
+            var seen = Set<Int>()
+            let voices = ranked.filter { seen.insert($0.cluster).inserted }.prefix(3)
+            return voices.compactMap { first in
+                guard overlapsMix(first.card) else { return first }
+                let group = ranked.filter { $0.cluster == first.cluster }
+                // Оценённые до пометки отрывки не годятся на замену. Ответ после
+                // пометки закрывает эту карточку, как и обычную.
+                guard let marked = decisions.lastIndex(where: { decision in
+                    decision.verdict == .mixed && decision.session == first.card.session.id &&
+                    group.contains { decision.start < $0.card.end && decision.end > $0.card.start }
+                }) else { return nil }
+                return group.first { item in
+                    !item.card.possibleMix && !overlapsMix(item.card) &&
+                    !decisions[..<marked].contains { $0.matches(item) }
+                }
+            }
+        }
+
+        func current(_ card: VoiceCard, undo: Bool = false) throws -> Candidate {
             // При записи очередь и список участников растут, но показанная реплика остаётся доступна.
+            if !undo && overlapsMix(card) { throw Failure.unavailable }
             let item = card.live ? items.first {
                 $0.card.start == card.start && $0.card.end == card.end &&
                 $0.card.proposed == card.proposed && $0.card.text == card.text
-            } : select(items, live: false).first { $0.card == card }
+            } : (undo ? items : selected(live: false)).first { $0.card == card }
             guard let item else { throw Failure.unavailable }
             return item
         }
@@ -201,7 +253,7 @@ public enum VoiceReview {
 
     private static func cards(in session: SessionDir, live: Bool) -> [VoiceCard] {
         guard let snapshot = try? Snapshot(session, live: live) else { return [] }
-        return select(snapshot.items, live: live).filter { item in
+        return snapshot.selected(live: live).filter { item in
             !snapshot.decisions.contains { $0.matches(item) }
         }.map(\.card)
     }
@@ -239,19 +291,21 @@ public enum VoiceReview {
         return wav
     }
 
-    public static func save(_ answer: VoiceAnswer, for card: VoiceCard) throws {
+    /// A mixed clip may be replaced by another excerpt, never by a slice of the same audio.
+    @discardableResult
+    public static func save(_ answer: VoiceAnswer, for card: VoiceCard) throws -> VoiceCard? {
         try update(card, answer: answer)
     }
 
     public static func undo(_ card: VoiceCard) throws {
-        try update(card, answer: nil)
+        _ = try update(card, answer: nil)
     }
 
-    private static func update(_ card: VoiceCard, answer: VoiceAnswer?) throws {
+    private static func update(_ card: VoiceCard, answer: VoiceAnswer?) throws -> VoiceCard? {
         writeLock.lock()
         defer { writeLock.unlock() }
         var snapshot = try Snapshot(card.session, live: card.live)
-        let item = try snapshot.current(card)
+        let item = try snapshot.current(card, undo: answer == nil)
         if let answer {
             guard !snapshot.decisions.contains(where: { $0.matches(item) }) else { throw Failure.invalidAnswer }
             let verdict: Decision.Verdict
@@ -262,6 +316,7 @@ public enum VoiceReview {
                 (verdict, confirmed) = (.correct, proposed)
             case .wrong: (verdict, confirmed) = (.wrong, nil)
             case .skip: (verdict, confirmed) = (.skip, nil)
+            case .mixed: (verdict, confirmed) = (.mixed, nil)
             case .named(let raw):
                 guard let value = name(raw) else { throw Failure.invalidAnswer }
                 (verdict, confirmed) = (.named, value)
@@ -276,5 +331,10 @@ public enum VoiceReview {
             snapshot.decisions.remove(at: index)
         }
         try JSONEncoder().encode(snapshot.decisions).write(to: reviewURL(card.session), options: .atomic)
+        guard answer == .mixed else { return nil }
+        return snapshot.selected(live: card.live).first { candidate in
+            candidate.cluster == item.cluster && !candidate.card.possibleMix &&
+            !snapshot.decisions.contains { $0.matches(candidate) }
+        }?.card
     }
 }

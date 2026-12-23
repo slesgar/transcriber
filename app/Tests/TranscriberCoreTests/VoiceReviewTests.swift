@@ -276,3 +276,109 @@ struct VoiceReviewTests {
         #expect(VoiceReview.cards(in: session).isEmpty)
     }
 }
+
+extension VoiceReviewTests {
+    @Test func mixedOffersNonoverlappingReplacementAndUndoRestoresOriginal() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = try #require(VoiceReview.cards(in: session).first)
+        let replacement = try VoiceReview.save(.mixed, for: first)
+        let other = try #require(replacement)
+        #expect(other.start == 0)
+        #expect(VoiceReview.cards(in: session).map(\.start) == [0, 8, 12])
+        let raw = try Data(contentsOf: reviews)
+        let answers = try #require(try JSONSerialization.jsonObject(with: raw) as? [[String: Any]])
+        #expect(answers.first?["verdict"] as? String == "mixed")
+        #expect(answers.first?["name"] == nil)
+        #expect(!VoiceReview.valid(first))
+        #expect(throws: (any Error).self) { try VoiceReview.save(.correct, for: first) }
+        try VoiceReview.save(.correct, for: other)
+        #expect(VoiceReview.cards(in: session).map(\.start) == [8, 12])
+        try VoiceReview.undo(other)
+        try VoiceReview.undo(first)
+        #expect(VoiceReview.cards(in: session).first == first)
+        #expect(!VoiceReview.valid(other))
+    }
+
+    @Test func liveUnknownMixedAvoidsOverlappingClipsAndSurvivesFinalization() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let rows = [utterance(1, 0, "Speaker 1"), utterance(4, 1, "Speaker 1"),
+                    utterance(6, 2, "Speaker 2"), utterance(8, 3, "Speaker 3")]
+        try state(rows, status: "recording")
+        let first = try #require(VoiceReview.liveCards(in: session).first { $0.start == 4 })
+        let replacement = try VoiceReview.save(.mixed, for: first)
+        #expect(replacement == nil)
+        #expect(VoiceReview.liveCards(in: session).map(\.start) == [8])
+        try state(rows)
+        #expect(VoiceReview.cards(in: session).map(\.start) == [8])
+    }
+
+    @Test func cleanPreferredAndPossibleMixIsOnlyAHint() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        var suspect = utterance(4, 1, "Лира", talk: "Миро")
+        suspect["possible_mix"] = true
+        try state([suspect, utterance(0, 0, "Лира")])
+        #expect(VoiceReview.cards(in: session).first?.start == 0)
+        try state([suspect])
+        let only = try #require(VoiceReview.cards(in: session).first)
+        #expect(only.possibleMix)
+        try VoiceReview.save(.correct, for: only)
+        #expect(VoiceReview.cards(in: session).isEmpty)
+        try state([utterance(8, 2, "Несколько голосов")])
+        let unknown = try #require(VoiceReview.cards(in: session).first)
+        #expect(unknown.proposed == nil)
+        #expect(!unknown.choices.contains("Несколько голосов"))
+        #expect(throws: (any Error).self) { try VoiceReview.save(.named("Несколько голосов"), for: unknown) }
+    }
+}
+
+extension VoiceReviewTests {
+    @Test func previouslyReviewedAlternativeDoesNotHideFreshReplacement() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let initial = utterance(0, 0, "Speaker 1", talk: "Лира")
+        try state([initial], status: "recording")
+        let heard = try #require(VoiceReview.liveCards(in: session).first)
+        try VoiceReview.save(.skip, for: heard)
+        let rows = [initial, utterance(4, 1, "Лира", talk: "Миро"), utterance(8, 2, "Лира"),
+                    utterance(12, 3, "Лира")]
+        try JSONSerialization.data(withJSONObject: [
+            "status": "finalized", "speaker_of_emb": [0, 0, 0, 0], "records": rows
+        ]).write(to: session.stateURL)
+        let first = try #require(VoiceReview.cards(in: session).first)
+        #expect(first.start == 4)
+        let next = try VoiceReview.save(.mixed, for: first)
+        let alternative = try #require(next)
+        #expect(alternative.start == 8)
+        try VoiceReview.save(.correct, for: alternative)
+        #expect(VoiceReview.cards(in: session).isEmpty)
+    }
+}
+
+extension VoiceReviewTests {
+    @Test func unresolvedSpeechDoesNotBecomeACardOrHideCleanAlternative() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        var unsafe = utterance(4, 1, "Лира", talk: "Миро")
+        unsafe["voice_uncertain"] = true
+        let clean = utterance(0, 0, "Лира")
+        let overlap = utterance(7, 2, "Рута")
+        let adjacent = utterance(8, 3, "Миро")
+        var microphone = utterance(1, 0, "Me", channel: "mic")
+        microphone["voice_uncertain"] = true
+        try state([overlap, adjacent, microphone, unsafe, clean])
+        let cards = VoiceReview.cards(in: session)
+        #expect(cards.map(\.start) == [0, 8])
+        try state([unsafe])
+        #expect(VoiceReview.cards(in: session).isEmpty)
+    }
+
+    @Test func uncertaintyInvalidatesLiveCardEvenWithoutAnEmbeddingOfItsOwn() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let known = utterance(0, 0, "Speaker 1", talk: "Миро")
+        try state([known], status: "recording")
+        let card = try #require(VoiceReview.liveCards(in: session).first)
+        var noise = utterance(3, nil, "Me", duration: 1, text: nil)
+        noise["voice_uncertain"] = true
+        try state([known, noise], status: "recording")
+        expectClosed(card)
+        #expect(!FileManager.default.fileExists(atPath: reviews.path))
+    }
+}

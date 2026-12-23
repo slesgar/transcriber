@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from .config import Config
+from .reviewed import MIXED_LABEL
 from .session import Meta, Rec, Session, atomic_write_text
 
 APPS: dict[str, tuple[str, str]] = {"kontur.talk": ("Толк", "Толке"), "zoom.us": ("Zoom", "Zoom")}
@@ -83,13 +84,15 @@ def render_raw(meta: Meta, records: list[Rec], n_speakers: int, status_text: str
     front = [] if meta.private else [
         "---", "type: raw", "source: local", f"source_date: {date}", "projects: []", "tags: [raw]", "---", ""]
     mark = [PRIVATE_HEADER, ""] if meta.private else []
+    mixed = any(r.channel == "sys" and (r.speaker == MIXED_LABEL or r.voice_uncertain) for r in records)
     lines = [
         *front,
         f"# {title} — {meta.started_at.strftime('%Y-%m-%d %H:%M')}", "",
         *mark,
         f"Локальная запись ({app}). Участники: {who}. "
         + (f"Участники по данным Толка: {', '.join(talk_participants)}. " if talk_participants else "")
-        + f"Говорящих на канале собеседников: {n_speakers}. "
+        + ("Точное число собеседников не определено из-за смешанных реплик. " if mixed
+           else f"Говорящих на канале собеседников: {n_speakers}. ")
         + (f"Опознаны по голосу: {', '.join(identified)}. " if identified else "")
         + (f"На микрофоне кроме владельца: {', '.join(mic_guests)}. " if mic_guests else "")
         + f"Статус: {status_text}. "

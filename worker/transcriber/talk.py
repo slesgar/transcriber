@@ -173,6 +173,21 @@ def active_timeline(samples: list[TalkSample]) -> list[Span]:
     return out
 
 
+def all_active_spans(samples: list[TalkSample]) -> list[Span]:
+    """Для предупреждения важны и одновременно подсвеченные плитки."""
+    spans = []
+    for i, sample in enumerate(samples):
+        end = samples[i + 1].t if i + 1 < len(samples) else math.inf
+        if end > sample.t:
+            spans.extend((sample.t, end, t.name) for t in sample.participants if t.active)
+    return spans
+
+
+def possible_mix(spans: list[Span], start: float, end: float, bot_patterns: list[str]) -> bool:
+    names = {name for name in _cover(spans, start, end) if not is_bot(name, bot_patterns)}
+    return len(names) > 1
+
+
 def _cover(timeline: list[Span], start: float, end: float) -> dict[str, float]:
     cover: dict[str, float] = {}
     for a, b, name in timeline:
@@ -260,6 +275,7 @@ class TalkFile:
         self._stamp = mark
         self.samples = load_talk(self.path) if mark is not None else []
         self.timeline = active_timeline(self.samples)
+        self.activity = all_active_spans(self.samples)
         return True
 
     def participants(self, bot_patterns: list[str] | None = None) -> list[str]:
