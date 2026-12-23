@@ -6,6 +6,31 @@ import TranscriberCore
 /// исходной подписи, пока новое имя или отказ ещё не отправлены.
 final class VoiceReviewWindow: NSObject, NSWindowDelegate {
     var onClose: (() -> Void)?
+    var onEmpty: (() -> Void)?
+    private(set) var liveSession: SessionDir?
+    private(set) var finishing: SessionDir?
+    private var exhausted = false
+    var needsCards: Bool { window != nil && current == nil && !exhausted }
+
+    func finishRecording(_ session: SessionDir) {
+        stop()
+        liveSession = nil
+        finishing = session
+        // После STOP воркер меняет подписи. Сохранённые ответы остаются на диске.
+        cards.removeAll()
+        previousQueue.removeAll()
+        index = 0
+        render()
+    }
+
+    func append(_ more: [VoiceCard]) {
+        guard needsCards else { return }
+        finishing = nil
+        if more.isEmpty && liveSession != nil { return }
+        exhausted = more.isEmpty
+        cards.append(contentsOf: more)
+        render()
+    }
     private(set) var window: NSWindow?
     private var cards = [VoiceCard]()
     private var index = 0
@@ -21,12 +46,22 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
     private let message = NSTextField(labelWithString: "")
     private let name = NSComboBox()
 
-    func show(_ cards: [VoiceCard]) {
+    func show(_ cards: [VoiceCard], live: SessionDir? = nil) {
+        let panel = prepare(cards, live: live)
+        panel.center()
+        NSApp.activate()
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    func prepare(_ cards: [VoiceCard], live: SessionDir? = nil) -> NSWindow {
+        liveSession = live
+        finishing = nil
+        exhausted = false
         self.cards = cards
         index = 0
         previousQueue.removeAll()
         let panel = (window as? ReviewPanel) ?? ReviewPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 448, height: 406),
+            contentRect: NSRect(x: 0, y: 0, width: 448, height: 448),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         panel.title = "Проверка голосов"
         panel.level = .normal
@@ -36,16 +71,14 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
         panel.review = self
         window = panel
         render()
-        panel.center()
-        NSApp.activate()
-        panel.makeKeyAndOrderFront(nil)
         privacyTimer?.invalidate()
         let check = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
-            guard let self, let session = self.cards.first?.session else { return }
+            guard let self, let session = self.current?.session ?? self.liveSession ?? self.finishing ?? self.cards.last?.session else { return }
             if !VoiceReview.permitsReview(session) { self.close() }
         }
         RunLoop.main.add(check, forMode: .common)
         privacyTimer = check
+        return panel
     }
 
     @objc func close() { window?.close() }
@@ -55,6 +88,8 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
         privacyTimer?.invalidate()
         privacyTimer = nil
         window = nil
+        liveSession = nil
+        finishing = nil
         cards.removeAll()
         index = 0
         previousQueue.removeAll()
@@ -100,7 +135,13 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
             if answer == .mixed {
                 // Пересекающиеся карточки могут исчезнуть из очереди до отмены.
                 previousQueue[index] = Array(cards.dropFirst(index + 1))
-                if let next { cards.insert(next, at: index + 1) }
+                if let next {
+                    cards.removeSubrange((index + 1)...)
+                    cards.append(next)
+                    cards.append(contentsOf: previousQueue[index, default: []].filter {
+                        $0.session != next.session || $0.start != next.start || $0.end != next.end
+                    })
+                }
             }
             index += 1
             render(direction: answer == .wrong ? -1 : 1)
@@ -115,6 +156,7 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
         stop()
         do {
             try VoiceReview.undo(cards[index - 1])
+            exhausted = false
             index -= 1
             if let tail = previousQueue.removeValue(forKey: index) {
                 cards.replaceSubrange((index + 1)..., with: tail)
@@ -202,14 +244,14 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
         let counter = label(root, "\(count) из \(cards.count)", 330, 15, 94, 18, 13, .medium)
         counter.alignment = .right
         counter.textColor = .secondaryLabelColor
-        message.frame = NSRect(x: 12, y: 378, width: 424, height: 20)
+        message.frame = NSRect(x: 12, y: 420, width: 424, height: 20)
         message.alignment = .center
         message.font = .systemFont(ofSize: 12)
         message.textColor = .secondaryLabelColor
         message.stringValue = ""
         root.addSubview(message)
 
-        let face = CardFace(frame: NSRect(x: 20, y: 48, width: 408, height: 286))
+        let face = CardFace(frame: NSRect(x: 20, y: 48, width: 408, height: 328))
         root.addSubview(face)
         guard let card = current else {
             let icon = NSImageView(frame: NSRect(x: 176, y: 48, width: 56, height: 56))
@@ -217,10 +259,13 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
             icon.imageScaling = .scaleProportionallyUpOrDown
             icon.contentTintColor = .systemGreen
             face.addSubview(icon)
-            label(face, index == 0 ? "Нет доступных отрывков" : "Готово", 12, 118, 384, 34, 24, .semibold)
-            label(face, index == 0 ? "Попробуй открыть проверку позже." : "Все карточки просмотрены.",
+            let title = liveSession != nil ? "Жду новые реплики" :
+                finishing != nil ? "Встреча обрабатывается" : exhausted ? "Готово" : "Ищу отрывки…"
+            label(face, title, 12, 118, 384, 34, 24, .semibold)
+            label(face, exhausted ? "Все доступные карточки просмотрены." : "Следующая карточка появится здесь.",
                   12, 158, 384, 22, 14).textColor = .secondaryLabelColor
             button(face, "Закрыть", #selector(close), 138, 208, 132, 34, .controlAccentColor)
+            if needsCards { onEmpty?() }
             return
         }
 
@@ -255,43 +300,47 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
         clock.stringValue = duration(ceil(card.end - card.start))
         face.addSubview(clock)
 
-        let quote = label(face, card.text, 24, card.live ? 144 : 152, 360, 55, 14)
+        let selecting = correcting || card.proposed == nil
+        let quote = label(face, card.text, 24, card.live ? 144 : 152, 360, selecting ? 55 : 92, 14)
         quote.textColor = .secondaryLabelColor
         quote.usesSingleLineMode = false
         quote.lineBreakMode = .byWordWrapping
         quote.cell?.truncatesLastVisibleLine = true
-        quote.maximumNumberOfLines = 3
+        quote.maximumNumberOfLines = selecting ? 3 : 5
         if card.live {
             label(face, "Слушай в наушниках, чтобы микрофон не записал звук.",
-                  12, 199, 384, 18, 12, .medium).textColor = .secondaryLabelColor
+                  12, selecting ? 199 : 238, 384, 18, 12, .medium).textColor = .secondaryLabelColor
         }
 
-        if correcting || card.proposed == nil {
-            name.frame = NSRect(x: 24, y: 225, width: 224, height: 32)
-            name.controlSize = .large
+        if selecting {
+            name.controlSize = .regular
+            name.font = .systemFont(ofSize: 14)
+            name.alignment = .left
             let choices = card.choices.filter { $0 != card.proposed }
             name.placeholderString = choices.isEmpty ? "Введи имя" : "Введи или выбери имя"
             name.setAccessibilityLabel("Имя говорящего")
             name.removeAllItems()
             name.addItems(withObjectValues: choices)
+            if name.indexOfSelectedItem >= 0 { name.deselectItem(at: name.indexOfSelectedItem) }
             name.stringValue = ""
+            name.frame = NSRect(x: 24, y: 222, width: 360, height: 32)
             name.completes = true
             face.addSubview(name)
-            button(face, "Сохранить", #selector(submitName), 260, 222, 124, 38, .controlAccentColor)
+            button(face, "Сохранить", #selector(submitName), 24, 270, 360, 38, .controlAccentColor)
             if correcting {
-                button(root, "Назад", #selector(back), 24, 341, 100, 30)
-                button(root, "Не знаю", #selector(reject), 148, 341, 152, 30).toolTip = "Отклонить предложенное имя"
+                button(root, "Назад", #selector(back), 20, 383, 116, 30)
+                button(root, "Не знаю", #selector(reject), 140, 383, 136, 30).toolTip = "Отклонить предложенное имя"
                 message.stringValue = "«Не знаю» — отклонить имя без замены"
                 window.makeFirstResponder(name)
             } else {
                 message.stringValue = choices.isEmpty ? "Введи имя или пропусти карточку" : "Введи имя или выбери из списка"
             }
         } else {
-            button(face, "←  Неправильно", #selector(changeName), 24, 220, 174, 42, .systemRed)
-            button(face, "Правильно  →", #selector(correct), 210, 220, 174, 42, .systemGreen)
+            button(face, "←  Неправильно", #selector(changeName), 24, 266, 174, 42, .systemRed)
+            button(face, "Правильно  →", #selector(correct), 210, 266, 174, 42, .systemGreen)
             message.stringValue = "Пробел — включить или остановить звук"
         }
-        button(root, "Пропустить  ↓", #selector(skip), correcting ? 291 : 146, 341, 156, 30)
+        button(root, "Пропустить  ↓", #selector(skip), correcting ? 280 : 146, 383, correcting ? 148 : 156, 30)
         if card.possibleMix {
             message.stringValue = "Возможно, здесь говорят несколько человек"
             message.textColor = .labelColor

@@ -198,6 +198,7 @@ public enum VoiceReview {
             items = candidates(session, meta: meta, state: state, samples: bytes / 2, live: live)
             do {
                 decisions = try read(reviewURL(session))
+                guard decisions.allSatisfy({ $0.session == session.id }) else { throw Failure.unavailable }
             } catch CocoaError.fileReadNoSuchFile {
                 decisions = []
             }
@@ -209,26 +210,29 @@ public enum VoiceReview {
             }
         }
 
-        // Сохраняем исходную тройку голосов. Только смешанный отрывок заменяем другим
-        // из той же группы. Обычный ответ или пропуск не пополняет очередь.
+        // Сначала разные голоса, затем повторные примеры по кругу.
+        // Карточки с подозрением на смесь всегда в конце.
         func selected(live: Bool) -> [Candidate] {
-            let ranked = ordered(items, live: live)
-            var seen = Set<Int>()
-            let voices = ranked.filter { seen.insert($0.cluster).inserted }.prefix(3)
-            return voices.compactMap { first in
-                guard overlapsMix(first.card) else { return first }
-                let group = ranked.filter { $0.cluster == first.cluster }
-                // Оценённые до пометки отрывки не годятся на замену. Ответ после
-                // пометки закрывает эту карточку, как и обычную.
-                guard let marked = decisions.lastIndex(where: { decision in
-                    decision.verdict == .mixed && decision.session == first.card.session.id &&
-                    group.contains { decision.start < $0.card.end && decision.end > $0.card.start }
-                }) else { return nil }
-                return group.first { item in
-                    !item.card.possibleMix && !overlapsMix(item.card) &&
-                    !decisions[..<marked].contains { $0.matches(item) }
-                }
+            var rounds = [Int: Int]()
+            var seen = [Double: Set<Double>]()
+            for decision in decisions {
+                seen[decision.start, default: []].insert(decision.end)
             }
+            var queue: [(round: Int, order: Int, candidate: Candidate)] = []
+            for (order, item) in ordered(items, live: live).enumerated() {
+                let card = item.card
+                guard seen[card.start, default: []].insert(card.end).inserted,
+                      !overlapsMix(card) else { continue }
+                let round = rounds[item.cluster, default: 0]
+                queue.append((round, order, item))
+                rounds[item.cluster] = round + 1
+            }
+            return queue.sorted {
+                if $0.candidate.card.possibleMix != $1.candidate.card.possibleMix {
+                    return !$0.candidate.card.possibleMix
+                }
+                return ($0.round, $0.order) < ($1.round, $1.order)
+            }.map(\.candidate)
         }
 
         func current(_ card: VoiceCard, undo: Bool = false) throws -> Candidate {
@@ -237,8 +241,8 @@ public enum VoiceReview {
             let item = card.live ? items.first {
                 $0.card.start == card.start && $0.card.end == card.end &&
                 $0.card.proposed == card.proposed && $0.card.text == card.text
-            } : (undo ? items : selected(live: false)).first { $0.card == card }
-            guard let item else { throw Failure.unavailable }
+            } : items.first { $0.card == card }
+            guard let item, undo || !decisions.contains(where: { $0.matches(item) }) else { throw Failure.unavailable }
             return item
         }
     }
@@ -253,9 +257,7 @@ public enum VoiceReview {
 
     private static func cards(in session: SessionDir, live: Bool) -> [VoiceCard] {
         guard let snapshot = try? Snapshot(session, live: live) else { return [] }
-        return snapshot.selected(live: live).filter { item in
-            !snapshot.decisions.contains { $0.matches(item) }
-        }.map(\.card)
+        return snapshot.selected(live: live).map(\.card)
     }
 
     public static func valid(_ card: VoiceCard) -> Bool {
@@ -307,7 +309,6 @@ public enum VoiceReview {
         var snapshot = try Snapshot(card.session, live: card.live)
         let item = try snapshot.current(card, undo: answer == nil)
         if let answer {
-            guard !snapshot.decisions.contains(where: { $0.matches(item) }) else { throw Failure.invalidAnswer }
             let verdict: Decision.Verdict
             let confirmed: String?
             switch answer {
@@ -333,8 +334,7 @@ public enum VoiceReview {
         try JSONEncoder().encode(snapshot.decisions).write(to: reviewURL(card.session), options: .atomic)
         guard answer == .mixed else { return nil }
         return snapshot.selected(live: card.live).first { candidate in
-            candidate.cluster == item.cluster && !candidate.card.possibleMix &&
-            !snapshot.decisions.contains { $0.matches(candidate) }
+            candidate.cluster == item.cluster && !candidate.card.possibleMix
         }?.card
     }
 }

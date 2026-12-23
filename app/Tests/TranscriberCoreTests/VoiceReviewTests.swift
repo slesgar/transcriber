@@ -45,8 +45,8 @@ struct VoiceReviewTests {
         ], status: "recording")
         #expect(VoiceReview.cards(in: session).isEmpty)
         let cards = VoiceReview.liveCards(in: session)
-        #expect(cards.map(\.start) == [12, 8, 4])
-        try #require(cards.count == 3)
+        #expect(cards.map(\.start) == [12, 8, 4, 0])
+        try #require(cards.count == 4)
         #expect(cards.allSatisfy { $0.live })
         #expect(cards[0].proposed == nil)
         #expect(cards[1].proposed == "Рута")
@@ -56,7 +56,7 @@ struct VoiceReviewTests {
         writer.write([Int16](repeating: 1, count: 16_000))
         #expect(VoiceReview.liveCards(in: session) == cards)
         writer.flush()
-        #expect(VoiceReview.liveCards(in: session).map(\.start) == [17, 12, 8])
+        #expect(VoiceReview.liveCards(in: session).map(\.start) == [17, 12, 8, 4, 0])
     }
 
     @Test func liveReopensForANewSegmentOfAnAlreadyReviewedVoice() throws {
@@ -86,7 +86,7 @@ struct VoiceReviewTests {
         try state([first, utterance(8, 1, "Speaker 1"), utterance(12, 2, "Speaker 2", talk: "Рута"),
                    utterance(16, 3, "Speaker 3")], status: "recording")
         let fresh = VoiceReview.liveCards(in: session)
-        #expect(fresh.map(\.start) == [16, 12, 8])
+        #expect(fresh.map(\.start) == [16, 12, 8, 4])
         #expect(fresh.first?.choices.contains("Зета") == true)
         #expect(VoiceReview.valid(card))
         #expect(try VoiceReview.audio(card).dropFirst(44) == Data(repeating: 7, count: 128_000))
@@ -130,7 +130,7 @@ struct VoiceReviewTests {
         try pcm.prefix(8 * 32_000 - 2).write(to: session.sysURL)
         expectClosed(card)
         try pcm.write(to: session.sysURL)
-        #expect(VoiceReview.valid(card))
+        #expect(!VoiceReview.valid(card)) // Решение уже записано.
         try session.requestStop()
         expectClosed(card)
         #expect(try Data(contentsOf: reviews) == before)
@@ -141,7 +141,7 @@ struct VoiceReviewTests {
     @Test func selectsConflictsAndUnidentifiedVoicesAcrossDistinctClusters() throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let cards = VoiceReview.cards(in: session)
-        #expect(cards.map(\.start) == [4, 8, 12])
+        #expect(cards.map(\.start) == [4, 8, 12, 16, 0])
         let first = try #require(cards.first)
         #expect(first.title == "Пример")
         #expect(first.proposed == "Лира")
@@ -175,12 +175,12 @@ struct VoiceReviewTests {
         let meta = try Data(contentsOf: session.metaURL)
         let state = try Data(contentsOf: session.stateURL)
         let cards = VoiceReview.cards(in: session)
-        try #require(cards.count == 3)
+        try #require(cards.count == 5)
         try VoiceReview.save(.correct, for: cards[0])
         try VoiceReview.save(.named(" Миро "), for: cards[1])
         try VoiceReview.save(.skip, for: cards[2])
         let reopened = try #require(SessionStore(root: root).open(id: session.id))
-        #expect(VoiceReview.cards(in: reopened).isEmpty)
+        #expect(VoiceReview.cards(in: reopened) == [cards[4], cards[3]])
         let data = try Data(contentsOf: reviews)
         let answers = try #require(try JSONSerialization.jsonObject(with: data) as? [[String: Any]])
         #expect(answers.map { $0["verdict"] as? String } == ["correct", "named", "skip"])
@@ -190,7 +190,7 @@ struct VoiceReviewTests {
         #expect(!String(decoding: data, as: UTF8.self).contains("Пример"))
         #expect(data.count < 2_000)
         try VoiceReview.undo(cards[0])
-        #expect(VoiceReview.cards(in: reopened) == [cards[0]])
+        #expect(VoiceReview.cards(in: reopened) == [cards[0]] + cards.suffix(2))
         try VoiceReview.save(.wrong, for: cards[0])
         #expect(try String(contentsOf: reviews, encoding: .utf8).contains("wrong"))
         #expect(try Data(contentsOf: session.stateURL) == state)
@@ -284,7 +284,7 @@ extension VoiceReviewTests {
         let replacement = try VoiceReview.save(.mixed, for: first)
         let other = try #require(replacement)
         #expect(other.start == 0)
-        #expect(VoiceReview.cards(in: session).map(\.start) == [0, 8, 12])
+        #expect(VoiceReview.cards(in: session).map(\.start) == [8, 0, 12, 16])
         let raw = try Data(contentsOf: reviews)
         let answers = try #require(try JSONSerialization.jsonObject(with: raw) as? [[String: Any]])
         #expect(answers.first?["verdict"] as? String == "mixed")
@@ -292,11 +292,11 @@ extension VoiceReviewTests {
         #expect(!VoiceReview.valid(first))
         #expect(throws: (any Error).self) { try VoiceReview.save(.correct, for: first) }
         try VoiceReview.save(.correct, for: other)
-        #expect(VoiceReview.cards(in: session).map(\.start) == [8, 12])
+        #expect(VoiceReview.cards(in: session).map(\.start) == [8, 12, 16])
         try VoiceReview.undo(other)
         try VoiceReview.undo(first)
         #expect(VoiceReview.cards(in: session).first == first)
-        #expect(!VoiceReview.valid(other))
+        #expect(VoiceReview.valid(other))
     }
 
     @Test func liveUnknownMixedAvoidsOverlappingClipsAndSurvivesFinalization() throws {
@@ -349,6 +349,9 @@ extension VoiceReviewTests {
         let alternative = try #require(next)
         #expect(alternative.start == 8)
         try VoiceReview.save(.correct, for: alternative)
+        let rest = VoiceReview.cards(in: session)
+        #expect(rest.map(\.start) == [12])
+        try VoiceReview.save(.skip, for: #require(rest.first))
         #expect(VoiceReview.cards(in: session).isEmpty)
     }
 }

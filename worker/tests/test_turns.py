@@ -28,6 +28,8 @@ def example(freqs, step=1):
     ([440]*3 + [880]*5, [0, 3]),
     ([440]*2 + [880]*2, [0, 2]),
     ([440]*3 + [880]*3 + [440]*3, [0, 3, 6]),
+    ([440]*4 + [880]*2 + [440]*4, [0, 4, 6]),
+    ([440]*4 + [880]*3 + [440]*4, [0, 4, 7]),
 ])
 def test_acoustic_change_cuts_on_words_without_tiles(freqs, starts):
     block, seg = example(freqs)
@@ -249,3 +251,14 @@ def test_can_turn_off_word_alignment(vault, tmp_path):
     pipe._handle_block("sys", block)
     assert [r.text for r in s.state.records] == [seg.text]
     assert not s.state.errors
+
+@pytest.mark.parametrize("side", [3, 4])
+def test_longer_context_confirms_change_when_one_second_is_unstable(side):
+    block, seg = example([440]*side + [880]*side)
+    def unstable(x):
+        if len(x) == SR:
+            return np.array([0., 0., 1.])
+        return np.array([1., 0., 0.]) if FakeEmbedder()(x)[4] else np.array([0., 1., 0.])
+    result = turns(Config(), block, seg, unstable, [])
+    assert [t.segment.start for t in result] == [0, side]
+    assert not any(t.uncertain for t in result)
