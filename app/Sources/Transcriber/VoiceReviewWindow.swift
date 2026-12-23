@@ -64,7 +64,9 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
             contentRect: NSRect(x: 0, y: 0, width: 448, height: 448),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         panel.title = "Проверка голосов"
-        panel.level = .normal
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         panel.sharingType = .none
         panel.isReleasedWhenClosed = false
         panel.delegate = self
