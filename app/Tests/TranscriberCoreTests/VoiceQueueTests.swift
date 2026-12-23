@@ -95,3 +95,96 @@ import AppKit
     review.append(cards)
     #expect(review.window == nil)
 }
+
+extension VoiceQueueTests {
+    @Test func archiveRotatesMeetingsAcrossReopenAndGroupsContinuations() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SessionStore(root: root)
+        let now = Date()
+        func create(_ offset: TimeInterval, _ meeting: String, hidden: Bool = false) throws -> SessionDir {
+            let dir = try store.create(app: "manual", title: "Разговор", participants: [],
+                                       now: now.addingTimeInterval(offset), private: hidden)
+            let records: [[String: Any]] = (0..<3).map {
+                ["start": 4*$0, "end": 4*$0 + 4, "channel": "sys", "speaker": $0 == 2 ? "Рута" : "Мира",
+                 "emb": $0, "text": "Пример"]
+            }
+            try JSONSerialization.data(withJSONObject: [
+                "status": "finalized", "raw_path": meeting, "records": records, "speaker_of_emb": [0,0,1]
+            ]).write(to: dir.stateURL)
+            try Data(repeating: 0, count: 384_000).write(to: dir.sysURL)
+            return dir
+        }
+        let oldest = try create(-240, "first")
+        let part = try create(-180, "second")
+        let continuation = try create(-120, "second")
+        let latest = try create(-60, "third")
+        let hidden = try create(0, "secret", hidden: true)
+        let initial = VoiceReviewCoordinator.recent(in: root)
+        #expect(initial.map(\.session.id) == [latest.id, oldest.id, continuation.id])
+        let first = try #require(initial.first)
+        try VoiceReview.save(.correct, for: first)
+        let reopened = VoiceReviewCoordinator.recent(in: root)
+        #expect(reopened.last?.session.id == latest.id)
+        #expect(reopened.last?.proposed == "Рута")
+        #expect(reopened.prefix(2).allSatisfy { $0.proposed == "Мира" })
+        let config = root.appendingPathComponent("config.yaml")
+        try Data("voice_min_samples: 2 # тест".utf8).write(to: config)
+        let goal = VoiceReview.reviewGoal(config: config)
+        #expect(goal == 2)
+        let focused = VoiceReviewCoordinator.recent(in: root, goal: goal)
+        #expect(focused.filter { $0.proposed == "Мира" }.count == 1)
+        let pinned = VoiceReviewCoordinator.recent(in: root, startingWith: part)
+        #expect(pinned.first?.session.id == part.id)
+        #expect(pinned.count == 3)
+        #expect(VoiceReviewCoordinator.recent(in: root, startingWith: hidden).isEmpty)
+        let another = try #require(reopened.first)
+        let replacement = try VoiceReview.save(.mixed, for: another)
+        #expect(replacement != nil)
+        #expect(VoiceReviewCoordinator.recent(in: root).filter { $0.session.id == another.session.id }.count <= 1)
+        try VoiceReview.undo(another)
+        var seen = Set<String>()
+        for _ in 0..<12 {
+            let batch = VoiceReviewCoordinator.recent(in: root)
+            if batch.isEmpty { break }
+            for card in batch {
+                #expect(card.session.id != hidden.id)
+                #expect(seen.insert("\(card.session.id)-\(card.start)").inserted)
+                try VoiceReview.save(.skip, for: card)
+            }
+        }
+        #expect(seen.count == 11)
+        #expect(VoiceReviewCoordinator.recent(in: root).isEmpty)
+    }
+}
+
+extension VoiceQueueTests {
+    @Test func reservePriorityForCleanExamplesOnLessReviewedMeetings() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SessionStore(root: root)
+        func fixture(mixed: Bool = false, unknown: Bool = false) throws -> SessionDir {
+            let dir = try store.create(app: "manual", title: "Разговор", participants: [])
+            let records: [[String: Any]] = (0..<2).map {
+                ["start": 4*$0, "end": 4*$0+4, "channel": "sys", "speaker": unknown && $0 == 0 ? "Speaker 1" : "Мира",
+                 "possible_mix": mixed, "text": "Пример", "emb": $0]
+            }
+            try JSONSerialization.data(withJSONObject: [
+                "status": "finalized", "records": records, "speaker_of_emb": [0, 0]
+            ]).write(to: dir.stateURL)
+            try Data(repeating: 0, count: 256_000).write(to: dir.sysURL)
+            return dir
+        }
+        let source = try fixture()
+        let suspect = try fixture(mixed: true)
+        let skipped = try fixture()
+        let clean = try fixture(unknown: true)
+        try VoiceReview.save(.correct, for: #require(VoiceReview.cards(in: source).first))
+        try VoiceReview.save(.skip, for: #require(VoiceReview.cards(in: skipped).first))
+        for sessions in [[skipped, source, clean], [suspect, clean, source, skipped]] {
+            let round = VoiceReview.archiveRound(sessions, startingWith: nil, goal: 2)
+            #expect(round.first?.session.id == clean.id)
+            #expect(round.first?.proposed == "Мира")
+        }
+    }
+}

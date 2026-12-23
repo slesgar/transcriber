@@ -132,7 +132,7 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
         guard VoiceReview.valid(card) else { render(); return }
         do {
             let next = try VoiceReview.save(answer, for: card)
-            if answer == .mixed {
+            if answer == .mixed && card.live {
                 // Пересекающиеся карточки могут исчезнуть из очереди до отмены.
                 previousQueue[index] = Array(cards.dropFirst(index + 1))
                 if let next {
