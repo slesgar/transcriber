@@ -1,0 +1,251 @@
+import Foundation
+
+public struct VoiceCard: Equatable {
+    public let session: SessionDir
+    public let start: Double
+    public let end: Double
+    public let title: String
+    public let proposed: String?
+    public let choices: [String]
+    public let text: String
+
+    public init(session: SessionDir, start: Double, end: Double, title: String,
+                proposed: String?, choices: [String], text: String) {
+        self.session = session
+        self.start = start
+        self.end = end
+        self.title = title
+        self.proposed = proposed
+        self.choices = choices
+        self.text = text
+    }
+}
+
+public enum VoiceAnswer: Equatable {
+    case correct, wrong, skip, named(String)
+}
+
+public enum VoiceReview {
+    private enum Failure: Error { case unavailable, invalidAnswer }
+    private static let sampleRate = 16_000
+    private static let writeLock = NSLock()
+
+    private struct Meta: Decodable {
+        let id: String
+        let title: String?
+        let participants: [String]?
+
+        private enum Key: String, CodingKey { case id, title, participants, privacy = "private" }
+
+        init(from decoder: Decoder) throws {
+            let data = try decoder.container(keyedBy: Key.self)
+            // У обычной записи приложение опускает ключ. Если он есть, допустимо только false.
+            if data.contains(.privacy), try data.decode(Bool.self, forKey: .privacy) {
+                throw Failure.unavailable
+            }
+            id = try data.decode(String.self, forKey: .id)
+            title = try data.decodeIfPresent(String.self, forKey: .title)
+            participants = try data.decodeIfPresent([String].self, forKey: .participants)
+        }
+    }
+
+    private struct State: Decodable {
+        let status: String
+        let speaker_of_emb: [Int]
+        let records: [Record]
+    }
+
+    private struct Record: Decodable {
+        let channel: String
+        let start, end: Double
+        let speaker: String
+        let text, talk: String?
+        let emb: Int?
+    }
+
+    private struct Decision: Codable {
+        enum Verdict: String, Codable { case correct, wrong, skip, named }
+        let session: String
+        let start, end: Double
+        let emb: Int
+        let suggested: String?
+        let verdict: Verdict
+        let name: String?
+        let reviewed_at: String
+
+        func matches(_ item: Candidate) -> Bool {
+            // The human judged the audio interval. Reprocessing can renumber its embedding.
+            session == item.card.session.id && start == item.card.start && end == item.card.end
+        }
+    }
+
+    private struct Candidate {
+        let card: VoiceCard
+        let emb: Int
+        let cluster: Int
+        let priority: Int
+    }
+
+    private static func name(_ raw: String?) -> String? {
+        guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.isEmpty, value != "Me",
+              value.range(of: #"^Speaker\s+\d+$"#, options: .regularExpression) == nil else { return nil }
+        return value
+    }
+
+    private static func select(_ session: SessionDir, meta: Meta, state: State, samples: Int) -> [Candidate] {
+        let records = state.records.filter { $0.channel == "sys" && $0.speaker != "Me" }
+        let names = (meta.participants ?? []) + records.flatMap { [$0.speaker, $0.talk] }.compactMap { $0 }
+        let choices = Set(names.compactMap(name)).sorted()
+        let title = meta.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let candidates = records.compactMap { record -> Candidate? in
+            guard let emb = record.emb, state.speaker_of_emb.indices.contains(emb),
+                  let text = record.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty,
+                  record.start >= 0, record.end <= Double(samples) / Double(sampleRate),
+                  (3...10).contains(record.end - record.start) else { return nil }
+
+            let proposed = name(record.speaker)
+            let talk = name(record.talk)
+            let conflict = proposed != nil && talk != nil && proposed != talk
+            let card = VoiceCard(session: session, start: record.start, end: record.end,
+                                 title: title.isEmpty ? session.id : title,
+                                 proposed: proposed, choices: choices, text: text)
+            return Candidate(card: card, emb: emb, cluster: state.speaker_of_emb[emb],
+                             priority: conflict ? 0 : proposed == nil ? 1 : 2)
+        }
+        // Выбираем один отрывок на голос. Ответы отфильтруем позже, чтобы очередь не пополнялась.
+        var seen = Set<Int>()
+        let ordered = candidates.sorted { ($0.priority, $0.card.start) < ($1.priority, $1.card.start) }
+        return Array(ordered.filter { seen.insert($0.cluster).inserted }.prefix(3))
+    }
+
+    private static func reviewURL(_ session: SessionDir) -> URL {
+        session.url.appendingPathComponent("voice-review.json")
+    }
+
+    private static func fileSize(_ url: URL) throws -> Int {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard attributes[.type] as? FileAttributeType == .typeRegular,
+              let bytes = attributes[.size] as? Int else { throw Failure.unavailable }
+        return bytes
+    }
+
+    private static func read<T: Decodable>(_ url: URL) throws -> T {
+        _ = try fileSize(url)
+        return try JSONDecoder().decode(T.self, from: Data(contentsOf: url))
+    }
+
+    /// Lightweight check for a visible window, including while another app has focus.
+    public static func permitsReview(_ session: SessionDir) -> Bool {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: session.url.path),
+              attributes[.type] as? FileAttributeType == .typeDirectory,
+              let meta: Meta = try? read(session.metaURL) else { return false }
+        return meta.id == session.id
+    }
+
+    private struct Snapshot {
+        let items: [Candidate]
+        var decisions: [Decision]
+
+        init(_ session: SessionDir) throws {
+            let attributes = try FileManager.default.attributesOfItem(atPath: session.url.path)
+            guard attributes[.type] as? FileAttributeType == .typeDirectory else { throw Failure.unavailable }
+            let meta: Meta = try read(session.metaURL)
+            guard meta.id == session.id else { throw Failure.unavailable }
+            let state: State = try read(session.stateURL)
+            guard state.status == "finalized" else { throw Failure.unavailable }
+            let bytes = try fileSize(session.sysURL)
+            guard bytes.isMultiple(of: 2) else { throw Failure.unavailable }
+            items = select(session, meta: meta, state: state, samples: bytes / 2)
+            do {
+                decisions = try read(reviewURL(session))
+            } catch CocoaError.fileReadNoSuchFile {
+                decisions = []
+            }
+        }
+
+        func current(_ card: VoiceCard) throws -> Candidate {
+            guard let item = items.first(where: { $0.card == card }) else { throw Failure.unavailable }
+            return item
+        }
+    }
+
+    public static func cards(in session: SessionDir) -> [VoiceCard] {
+        guard let snapshot = try? Snapshot(session) else { return [] }
+        return snapshot.items.filter { item in
+            !snapshot.decisions.contains { $0.matches(item) }
+        }.map(\.card)
+    }
+
+    public static func valid(_ card: VoiceCard) -> Bool {
+        (try? Snapshot(card.session).current(card)) != nil
+    }
+
+    public static func audio(_ card: VoiceCard) throws -> Data {
+        _ = try Snapshot(card.session).current(card)
+        let handle = try FileHandle(forReadingFrom: card.session.sysURL)
+        defer { try? handle.close() }
+        let start = Int((card.start * Double(sampleRate)).rounded())
+        let end = Int((card.end * Double(sampleRate)).rounded())
+        let count = (end - start) * 2
+        try handle.seek(toOffset: UInt64(start * 2))
+        guard let pcm = try handle.read(upToCount: count), pcm.count == count else { throw Failure.unavailable }
+
+        var wav = Data("RIFF".utf8)
+        func append<T: FixedWidthInteger>(_ value: T) {
+            withUnsafeBytes(of: value.littleEndian) { wav.append(contentsOf: $0) }
+        }
+        append(UInt32(36 + count))
+        wav.append(Data("WAVEfmt ".utf8))
+        append(UInt32(16))
+        append(UInt16(1)) // PCM
+        append(UInt16(1)) // моно
+        append(UInt32(sampleRate))
+        append(UInt32(sampleRate * 2))
+        append(UInt16(2))
+        append(UInt16(16))
+        wav.append(Data("data".utf8))
+        append(UInt32(count))
+        wav.append(pcm)
+        return wav
+    }
+
+    public static func save(_ answer: VoiceAnswer, for card: VoiceCard) throws {
+        try update(card, answer: answer)
+    }
+
+    public static func undo(_ card: VoiceCard) throws {
+        try update(card, answer: nil)
+    }
+
+    private static func update(_ card: VoiceCard, answer: VoiceAnswer?) throws {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        var snapshot = try Snapshot(card.session)
+        let item = try snapshot.current(card)
+        if let answer {
+            guard !snapshot.decisions.contains(where: { $0.matches(item) }) else { throw Failure.invalidAnswer }
+            let verdict: Decision.Verdict
+            let confirmed: String?
+            switch answer {
+            case .correct:
+                guard let proposed = card.proposed else { throw Failure.invalidAnswer }
+                (verdict, confirmed) = (.correct, proposed)
+            case .wrong: (verdict, confirmed) = (.wrong, nil)
+            case .skip: (verdict, confirmed) = (.skip, nil)
+            case .named(let raw):
+                guard let value = name(raw) else { throw Failure.invalidAnswer }
+                (verdict, confirmed) = (.named, value)
+            }
+            snapshot.decisions.append(Decision(session: card.session.id, start: card.start, end: card.end,
+                                               emb: item.emb, suggested: card.proposed, verdict: verdict,
+                                               name: confirmed, reviewed_at: ISO8601DateFormatter().string(from: Date())))
+        } else {
+            guard let index = snapshot.decisions.firstIndex(where: { $0.matches(item) }) else {
+                throw Failure.invalidAnswer
+            }
+            snapshot.decisions.remove(at: index)
+        }
+        try JSONEncoder().encode(snapshot.decisions).write(to: reviewURL(card.session), options: .atomic)
+    }
+}

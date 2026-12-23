@@ -4,6 +4,7 @@ import TranscriberCore
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let log = Log.shared
     private let status = StatusItem()
+    private let voices = VoiceReviewCoordinator()
     private let prompt = PromptPanel()
     private let stopPrompt = PromptPanel()
     /// «Продолжить» on the silence card mutes it until someone speaks again.
@@ -61,6 +62,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // first question to the agent is already waiting
         DispatchQueue.global(qos: .utility).async { _ = ShellPath.discovered }
         _ = TalkInspector.ensureAccessibility()
+        voices.available = { [weak self] in
+            guard let self else { return false }
+            return self.controller.current == nil && self.activeApp == nil && !self.prompt.isShowing
+        }
+        voices.onLoading = { [weak self] in self?.status.setVoiceLoading($0) }
+        controller.beforeCapture = { [weak self] in self?.voices.interrupt() }
+        controller.onPublicStop = { [weak self] dir in self?.voices.afterRecording(dir) }
+        status.setOffers(!voices.muted)
+        status.onOffers = { [weak self] in
+            guard let self else { return }
+            self.voices.muted.toggle()
+            self.status.setOffers(!self.voices.muted)
+        }
+        status.onReview = { [weak self] in
+            guard let self, self.controller.current == nil else { return }
+            self.voices.open()
+        }
         status.onToggle = { [weak self] in self?.toggle() }
         status.onOpenNote = { [weak self] in self?.openNote() }
         status.onOpenSettings = { SettingsWindow.shared.show() }
@@ -139,11 +157,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        voices.interrupt()
         controller.stop(reason: .quit)
     }
 
     private func tick() {
         controller.checkHealth(now: Date())
+        voices.tick()
         watchSilence(now: Date())
         showIdleMeetingHint()
         recheckPendingBrowser()
@@ -221,6 +241,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let event else { return }
         switch event {
         case .started(let app):
+            voices.interrupt()
             log.info("meeting detected in \(app)")
             if controller.current != nil || declinedApp == app { return }
             guard AppDelegate.browserApps.contains(app) else {
