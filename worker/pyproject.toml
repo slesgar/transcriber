@@ -1,6 +1,6 @@
 [project]
 name = "transcriber-worker"
-version = "0.8.1"
+version = "0.8.2"
 description = "Add your description here"
 requires-python = ">=3.12"
 dependencies = [

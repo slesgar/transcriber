@@ -188,3 +188,17 @@ extension VoiceQueueTests {
         }
     }
 }
+
+@MainActor
+@Test func voiceReviewFloatsOnlyWhenOpened() throws {
+    _ = NSApplication.shared
+    let review = VoiceReviewWindow()
+    #expect(review.window == nil)
+    let panel = review.prepare([])
+    defer { review.close() }
+    #expect(panel.level == .floating)
+    #expect(!panel.hidesOnDeactivate)
+    #expect(panel.collectionBehavior.contains(.moveToActiveSpace))
+    #expect(panel.collectionBehavior.contains(.fullScreenAuxiliary))
+    #expect(!panel.isVisible)
+}
