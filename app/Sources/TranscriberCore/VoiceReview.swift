@@ -55,6 +55,7 @@ public enum VoiceReview {
 
     private struct State: Decodable {
         let status: String
+        let raw_path: String?
         let speaker_of_emb: [Int]
         let records: [Record]
     }
@@ -176,6 +177,7 @@ public enum VoiceReview {
     }
 
     private struct Snapshot {
+        let meeting: String
         let items: [Candidate]
         var decisions: [Decision]
 
@@ -185,6 +187,7 @@ public enum VoiceReview {
             let meta: Meta = try read(session.metaURL)
             guard meta.id == session.id else { throw Failure.unavailable }
             let state: State = try read(session.stateURL)
+            meeting = state.raw_path.flatMap { $0.isEmpty ? nil : $0 } ?? session.id
             guard state.status == (live ? "recording" : "finalized") else { throw Failure.unavailable }
             if live {
                 // STOP появляется раньше, чем воркер завершает обработку и меняет статус.
@@ -245,6 +248,86 @@ public enum VoiceReview {
             guard let item, undo || !decisions.contains(where: { $0.matches(item) }) else { throw Failure.unavailable }
             return item
         }
+    }
+
+    // Путь нужен только как общий ключ частей одной встречи. Саму заметку не открываем.
+    private struct Meeting {
+        var reviewed = 0
+        var confirmed = Set<String>()
+        var options = [VoiceCard]()
+        var names = Set<String?>()
+
+        mutating func add(_ snapshot: Snapshot) {
+            reviewed += snapshot.decisions.count
+            for decision in snapshot.decisions where decision.verdict == .correct || decision.verdict == .named {
+                if let name = decision.name { confirmed.insert(name) }
+            }
+            // Для каждого имени достаточно одного примера. Остальные вернутся в следующих кругах.
+            for item in snapshot.selected(live: false) {
+                let card = item.card
+                if names.insert(card.proposed).inserted { options.append(card) }
+                else if !card.possibleMix, let i = options.firstIndex(where: { $0.proposed == card.proposed && $0.possibleMix }) {
+                    options[i] = card
+                }
+            }
+        }
+    }
+
+    public static func reviewGoal(config: URL) -> Int {
+        let yaml = (try? String(contentsOf: config, encoding: .utf8)) ?? ""
+        // Умолчание worker/transcriber/config.py, Config.voice_min_samples.
+        return max(1, SettingsStore.yamlValue(yaml, key: "voice_min_samples").flatMap(Int.init) ?? 3)
+    }
+
+    /// По одному отрывку из каждой встречи. Голос из той же встречи не приближает к порогу.
+    public static func archiveRound(_ sessions: [SessionDir], startingWith preferred: SessionDir?,
+                                    goal: Int) -> [VoiceCard] {
+        var meetings = [String: Meeting]()
+        var order = [String]()
+        var preferredKey: String?
+        for session in sessions {
+            guard let snapshot = try? Snapshot(session, live: false) else { continue }
+            let key = snapshot.meeting
+            if meetings[key] == nil { order.append(key) }
+            if session.id == preferred?.id { preferredKey = key }
+            meetings[key, default: Meeting()].add(snapshot)
+        }
+        var counts = [String: Int]()
+        for meeting in meetings.values {
+            for name in meeting.confirmed { counts[name, default: 0] += 1 }
+        }
+
+        // Перемежаем новые и старые записи, чтобы даже короткая проверка охватывала разные даты.
+        let active = order.filter { meetings[$0]?.options.isEmpty == false }
+        var picks: [(priority: Int, reviews: Int, position: Int, card: VoiceCard)] = []
+        var offered = [String: Int]()
+        let alternating = active.indices.map { pos in
+            active[pos.isMultiple(of: 2) ? pos / 2 : active.count - 1 - pos / 2]
+        }
+        // Сначала распределяем недостающие подтверждения по менее размеченным встречам.
+        let positions = alternating.indices.sorted {
+            (meetings[alternating[$0]]?.reviewed ?? 0, $0) < (meetings[alternating[$1]]?.reviewed ?? 0, $1)
+        }
+        for pos in positions {
+            let key = alternating[pos]
+            guard let meeting = meetings[key] else { continue }
+            func priority(_ card: VoiceCard) -> Int {
+                let risk = card.possibleMix ? 4 : 0
+                guard let name = card.proposed else { return risk + 1 }
+                if meeting.confirmed.contains(name) { return risk + 3 }
+                let count = counts[name, default: 0]
+                if count + offered[name, default: 0] >= goal { return risk + 2 }
+                return risk + (count > 0 ? 0 : 1)
+            }
+            guard let best = meeting.options.min(by: { priority($0) < priority($1) }) else { continue }
+            picks.append((key == preferredKey ? -1 : priority(best), meeting.reviewed, pos, best))
+            if !best.possibleMix, let name = best.proposed, !meeting.confirmed.contains(name) {
+                offered[name, default: 0] += 1
+            }
+        }
+        return picks.sorted {
+            ($0.priority, $0.reviews, $0.position) < ($1.priority, $1.reviews, $1.position)
+        }.map(\.card)
     }
 
     public static func cards(in session: SessionDir) -> [VoiceCard] {

@@ -27,7 +27,8 @@ final class VoiceReviewCoordinator {
             let more: [VoiceCard]
             if let live { more = VoiceReview.liveCards(in: live) }
             else if pending { more = [] }
-            else { more = Self.recent(in: AppPaths.sessions, startingWith: finishing) }
+            else { more = Self.recent(in: AppPaths.sessions, startingWith: finishing,
+                                      goal: VoiceReview.reviewGoal(config: AppPaths.workerConfig)) }
             DispatchQueue.main.async {
                 guard let self, self.refill == token else { return }
                 self.refill = nil
@@ -146,7 +147,8 @@ final class VoiceReviewCoordinator {
             let cards: [VoiceCard]
             if processing { cards = [] }
             else if live, let target { cards = VoiceReview.liveCards(in: target) }
-            else { cards = Self.recent(in: AppPaths.sessions, startingWith: target) }
+            else { cards = Self.recent(in: AppPaths.sessions, startingWith: target,
+                                      goal: VoiceReview.reviewGoal(config: AppPaths.workerConfig)) }
             let waitForSpeech = live && target.map(VoiceReview.permitsReview) == true
             DispatchQueue.main.async {
                 guard let self, self.request == token else { return }
@@ -168,24 +170,23 @@ final class VoiceReviewCoordinator {
         !dir.isPrivate() && dir.status() != "finalized"
     }
 
-    static func recent(in root: URL, startingWith session: SessionDir? = nil) -> [VoiceCard] {
+    static func recent(in root: URL, startingWith session: SessionDir? = nil, goal: Int = 3) -> [VoiceCard] {
         if let session {
             guard VoiceReview.permitsReview(session), session.status() == "finalized" else { return [] }
-            let cards = VoiceReview.cards(in: session)
-            if !cards.isEmpty { return cards }
         }
         let dirs = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil,
                                                                   options: .skipsHiddenFiles)) ?? []
+        var sessions = session.map { [$0] } ?? []
         for url in dirs.sorted(by: {
             $0.lastPathComponent.compare($1.lastPathComponent, options: .numeric) == .orderedDescending
         }) {
             guard url.lastPathComponent.range(of: #"^\d{4}-\d{2}-\d{2}-\d{4}(-\d+)?$"#,
                                               options: .regularExpression) != nil else { continue }
             let dir = SessionDir(url: url)
-            guard dir != session, FileManager.default.fileExists(atPath: dir.sysURL.path) else { continue }
-            let cards = VoiceReview.cards(in: dir)
-            if !cards.isEmpty { return cards }
+            guard dir.id != session?.id, VoiceReview.permitsReview(dir),
+                  FileManager.default.fileExists(atPath: dir.sysURL.path) else { continue }
+            sessions.append(dir)
         }
-        return []
+        return VoiceReview.archiveRound(sessions, startingWith: session, goal: goal)
     }
 }
