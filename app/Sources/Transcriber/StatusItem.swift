@@ -16,6 +16,10 @@ final class StatusItem {
 
     private let voices = NSMenuItem(title: "Проверить голоса…", action: #selector(reviewAction), keyEquivalent: "")
     private let offers = NSMenuItem(title: "Предлагать проверку после встречи", action: #selector(offersAction), keyEquivalent: "")
+    private var recording = false
+    private var isPrivate = false
+    private var loading = false
+    private var noticeTimeout: DispatchWorkItem?
     var onReview: (() -> Void)?
     var onOffers: (() -> Void)?
     var onToggle: (() -> Void)?
@@ -68,7 +72,9 @@ final class StatusItem {
         statusLine.title = baseStatus
         toggle.title = recording ? "Остановить запись" : "Начать запись"
         openNote.isEnabled = recording
-        voices.isEnabled = !recording
+        self.recording = recording
+        self.isPrivate = isPrivate
+        updateReviewItem()
         if !recording { showButton.isHidden = true }
     }
 
@@ -109,10 +115,30 @@ final class StatusItem {
     }
 
     func setOffers(_ enabled: Bool) { offers.state = enabled ? .on : .off }
-    func setVoiceLoading(_ loading: Bool) {
-        voices.title = loading ? "Подбираю фрагменты…" : "Проверить голоса…"
-        voices.isEnabled = !loading && !openNote.isEnabled
+    static func canReview(recording: Bool, isPrivate: Bool, loading: Bool) -> Bool {
+        !loading && !(recording && isPrivate)
     }
+
+    func setVoiceLoading(_ loading: Bool) {
+        self.loading = loading
+        updateReviewItem()
+    }
+
+    private func updateReviewItem() {
+        voices.title = loading ? "Подбираю фрагменты…" : "Проверить голоса…"
+        voices.isEnabled = Self.canReview(recording: recording, isPrivate: isPrivate, loading: loading)
+    }
+
+    func setVoiceNotice(_ text: String?) {
+        noticeTimeout?.cancel()
+        item.button?.imagePosition = .imageLeading
+        item.button?.title = text.map { " " + $0 } ?? ""
+        guard text != nil else { return }
+        let timeout = DispatchWorkItem { [weak self] in self?.item.button?.title = "" }
+        noticeTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: timeout)
+    }
+
     @objc private func reviewAction() { onReview?() }
     @objc private func offersAction() { onOffers?() }
     @objc private func toggleAction() { onToggle?() }

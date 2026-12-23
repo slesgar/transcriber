@@ -35,6 +35,109 @@ struct VoiceReviewTests {
         ]).write(to: session.stateURL)
     }
 
+    @Test func liveOffersRecentDistinctVoicesOnlyWhenPCMIsFlushed() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        #expect(VoiceReview.liveCards(in: session).isEmpty)
+        try state([
+            utterance(0, 0, "Speaker 1"), utterance(4, 2, "Speaker 2"),
+            utterance(8, 1, "Speaker 1", talk: "Рута"), utterance(12, 3, "Speaker 3"),
+            utterance(17, 4, "Speaker 4"), utterance(16, 4, "Me", channel: "mic")
+        ], status: "recording")
+        #expect(VoiceReview.cards(in: session).isEmpty)
+        let cards = VoiceReview.liveCards(in: session)
+        #expect(cards.map(\.start) == [12, 8, 4])
+        try #require(cards.count == 3)
+        #expect(cards.allSatisfy { $0.live })
+        #expect(cards[0].proposed == nil)
+        #expect(cards[1].proposed == "Рута")
+        #expect(Set(cards[1].choices) == ["Лира", "Миро", "Рута"])
+        let writer = try PcmWriter(url: session.sysURL, flushEvery: 32_000)
+        defer { writer.close() }
+        writer.write([Int16](repeating: 1, count: 16_000))
+        #expect(VoiceReview.liveCards(in: session) == cards)
+        writer.flush()
+        #expect(VoiceReview.liveCards(in: session).map(\.start) == [17, 12, 8])
+    }
+
+    @Test func liveReopensForANewSegmentOfAnAlreadyReviewedVoice() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = utterance(0, 0, "Speaker 1")
+        try state([first], status: "recording")
+        let card = try #require(VoiceReview.liveCards(in: session).first)
+        try VoiceReview.save(.named("Миро"), for: card)
+        #expect(VoiceReview.liveCards(in: session).isEmpty)
+        try state([first, utterance(4, 1, "Speaker 1", talk: "Лира")], status: "recording")
+        let next = try #require(VoiceReview.liveCards(in: session).first)
+        #expect(next.start == 4)
+        try state([first, utterance(4, 1, "Speaker 1", talk: "Миро")], status: "recording")
+        #expect(!VoiceReview.valid(next))
+        #expect(throws: (any Error).self) { try VoiceReview.save(.correct, for: next) }
+        #expect(VoiceReview.liveCards(in: session).first?.proposed == "Миро")
+    }
+
+    @Test func liveCardSurvivesNewChoicesAndRollsOffTheQueueWithoutLosingItsInterval() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = utterance(4, 0, "Speaker 1", talk: "Лира")
+        try state([first], status: "recording")
+        let card = try #require(VoiceReview.liveCards(in: session).first)
+        var meta = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: session.metaURL)) as? [String: Any])
+        meta["participants"] = ["Лира", "Миро", "Зета"]
+        try JSONSerialization.data(withJSONObject: meta).write(to: session.metaURL)
+        try state([first, utterance(8, 1, "Speaker 1"), utterance(12, 2, "Speaker 2", talk: "Рута"),
+                   utterance(16, 3, "Speaker 3")], status: "recording")
+        let fresh = VoiceReview.liveCards(in: session)
+        #expect(fresh.map(\.start) == [16, 12, 8])
+        #expect(fresh.first?.choices.contains("Зета") == true)
+        #expect(VoiceReview.valid(card))
+        #expect(try VoiceReview.audio(card).dropFirst(44) == Data(repeating: 7, count: 128_000))
+        let stateBefore = try Data(contentsOf: session.stateURL)
+        try VoiceReview.save(.correct, for: card)
+        try VoiceReview.undo(card)
+        try VoiceReview.save(.named(" Миро "), for: card)
+        #expect(try Data(contentsOf: session.stateURL) == stateBefore)
+        let result = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: reviews)) as? [[String: Any]])
+        #expect(result.count == 1)
+        #expect(result.first?["session"] as? String == session.id)
+        #expect(result.first?["start"] as? Double == 4)
+        #expect(result.first?["end"] as? Double == 8)
+        #expect(result.first?["suggested"] as? String == "Лира")
+        #expect(result.first?["name"] as? String == "Миро")
+        try state([utterance(4, 4, "Миро")])
+        #expect(VoiceReview.cards(in: session).isEmpty)
+        #expect(VoiceReview.liveCards(in: session).isEmpty)
+        expectClosed(card)
+    }
+
+    @Test func liveRechecksStopPrivacySessionAndPCMBeforeEveryAccess() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let record = utterance(4, 1, "Speaker 1", talk: "Рута")
+        try state([record], status: "recording")
+        let card = try #require(VoiceReview.liveCards(in: session).first)
+        try VoiceReview.save(.correct, for: card)
+        #expect(VoiceReview.liveCards(in: session).isEmpty)
+        #expect(throws: (any Error).self) { try VoiceReview.save(.skip, for: card) }
+        let before = try Data(contentsOf: reviews)
+        let meta = try Data(contentsOf: session.metaURL)
+        for invalid in [["id": session.id, "private": true] as [String: Any], ["id": "other"]] {
+            try JSONSerialization.data(withJSONObject: invalid).write(to: session.metaURL)
+            expectClosed(card)
+        }
+        try meta.write(to: session.metaURL)
+        try state([record], status: "processing")
+        expectClosed(card)
+        try state([record], status: "recording")
+        let pcm = try Data(contentsOf: session.sysURL)
+        try pcm.prefix(8 * 32_000 - 2).write(to: session.sysURL)
+        expectClosed(card)
+        try pcm.write(to: session.sysURL)
+        #expect(VoiceReview.valid(card))
+        try session.requestStop()
+        expectClosed(card)
+        #expect(try Data(contentsOf: reviews) == before)
+        try state([utterance(8, 2, "Рута")])
+        #expect(VoiceReview.cards(in: session).first?.live == false)
+    }
+
     @Test func selectsConflictsAndUnidentifiedVoicesAcrossDistinctClusters() throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let cards = VoiceReview.cards(in: session)
@@ -104,6 +207,7 @@ struct VoiceReviewTests {
 
     private func expectClosed(_ card: VoiceCard) {
         #expect(VoiceReview.cards(in: session).isEmpty)
+        if card.live { #expect(VoiceReview.liveCards(in: session).isEmpty) }
         #expect(!VoiceReview.valid(card))
         #expect(throws: (any Error).self) { try VoiceReview.audio(card) }
         #expect(throws: (any Error).self) { try VoiceReview.save(.skip, for: card) }

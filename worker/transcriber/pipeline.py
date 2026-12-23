@@ -14,6 +14,7 @@ from .echo import drop_repeated_residue, is_acoustic_residue, is_echo, is_residu
 from .owner import ME, learn_owner, owner_mature, relabel_mic
 from .pcm import PcmReader, read_range
 from .quality import junk_reason, prompt_vocabulary, strip_leak_prefix
+from .reviewed import reviewed_voices
 from .session import Rec, Session, State
 from .speakers import OnlineClusterer, absorb_small_clusters, label, recluster, speaker_index, split_by_names
 from .talk import MIN_SHARE, Span, TalkFile, is_bot, is_room, is_shared, span_share, speaker_for_span
@@ -269,12 +270,21 @@ def recluster_records(cfg: Config, st: State, library: VoiceLibrary | None = Non
     votes = {} if private else talk_vote(st)
     names: dict[int, str] = {c: name for c, (name, _agreement) in votes.items()}
     lib: VoiceLibrary | None = None
+    answers = {}
     if not private:
         lib = library if library is not None else VoiceLibrary(cfg.voices_dir, cfg.voice_match_similarity)
+        matching = lib
+        if library is None and session_id:
+            answers, matching = reviewed_voices(cfg, session_id, st, lib)
         taken = set(names.values())
-        for cluster, name in name_clusters(cfg, st, lib).items():
+        for cluster, name in name_clusters(cfg, st, matching).items():
             if cluster not in names and name not in taken:
                 names[cluster] = name
+        # Человек проверил только одну реплику. При конфликте не учим весь спорный кластер.
+        for emb, answer in answers.items():
+            cluster = st.speaker_of_emb[emb]
+            if cluster in votes and answer.conflicts(votes[cluster][0]):
+                del votes[cluster]
         talk_autolearn(cfg, st, votes, session_id or "")
     st.speaker_names = {str(c): names[c] for c in sorted(names)}
     _label_mic(cfg, st, lib, names, private, session_id or "")
@@ -300,6 +310,13 @@ def recluster_records(cfg: Config, st: State, library: VoiceLibrary | None = Non
         if r.talk and r.talk != r.speaker and spans and \
                 span_share(spans, r.start, r.end, r.talk) >= TALK_RECORD_KEEP:
             r.speaker = r.talk
+        # Правка последней, чтобы короткая реплика соседа не унаследовала её.
+        if r.emb in answers:
+            answer = answers[r.emb]
+            if answer.name:
+                r.speaker = answer.name
+            elif answer.rejected == r.speaker:
+                r.speaker = label(st.speaker_of_emb[r.emb])
 
 
 Asr = Callable[[np.ndarray, str], list[Segment]]

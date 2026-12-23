@@ -6,15 +6,16 @@ import TranscriberCore
 /// agent. An answer slides up as a sheet over ~70% of the transcript; every question of the meeting
 /// is one conversation (`MeetingChat`), kept in the session's `qa.jsonl`.
 ///
-/// Non-activating: the meeting app keeps focus, yet the panel can still become key, so the text
-/// scrolls, selects and copies and the field takes typing. Kept out of screen sharing — a live
-/// transcript on a shared screen is exactly the leak a private recording exists to avoid.
+/// Обычное окно без закрепления поверх других приложений. На передний план его
+/// возвращает только клик пользователя, обновление текста не меняет фокус.
 final class TranscriptWindow: NSObject, NSWindowDelegate {
     var onOpenNote: (() -> Void)?
+    var onReview: (() -> Void)? { didSet { reviewButton?.isHidden = isPrivate || onReview == nil } }
     var onStop: (() -> Void)?
     var onHide: (() -> Void)?
 
-    private var panel: NSPanel?
+    private var panel: NSWindow?
+    private var reviewButton: NSButton?
     private var textView: NSTextView?
     private let pill = NSTextField(labelWithString: "")
     private let pillBox = NSView()
@@ -60,7 +61,7 @@ final class TranscriptWindow: NSObject, NSWindowDelegate {
     static let tick: TimeInterval = 1
     static let contextDefaultsKey = "agentWithContext"
 
-    var isVisible: Bool { panel?.isVisible ?? false }
+    var isForeground: Bool { panel?.isKeyWindow == true && NSApp.isActive }
     var session: SessionDir? { follower?.session }
 
     func show(session: SessionDir, title: String?, startedAt: Date?, near anchor: NSRect?, private priv: Bool = false) {
@@ -73,15 +74,16 @@ final class TranscriptWindow: NSObject, NSWindowDelegate {
         self.startedAt = startedAt
         meetingTitle = title?.isEmpty == false ? title : nil
         let p = panel ?? makePanel()
+        reviewButton?.isHidden = isPrivate || onReview == nil
         p.title = meetingTitle ?? "Транскрипт"
         let opening = !p.isVisible
         if opening { place(p, near: anchor) }
         refreshComposer()
-        renderAnswers()
+        if opening { renderAnswers() }
         refresh()
         if opening { textView?.scrollToEndOfDocument(nil) }   // a fresh look starts at the latest line
-        p.orderFrontRegardless()
-        p.makeKey()
+        NSApp.activate()
+        p.makeKeyAndOrderFront(nil)
         if timer == nil {
             let t = Timer(timeInterval: Self.tick, repeats: true) { [weak self] _ in self?.refresh() }
             RunLoop.main.add(t, forMode: .common)
@@ -130,6 +132,11 @@ final class TranscriptWindow: NSObject, NSWindowDelegate {
     // MARK: - Transcript
 
     private func refresh() {
+        if !isPrivate, session?.isPrivate() == true {
+            isPrivate = true
+            reviewButton?.isHidden = true
+            refreshComposer()
+        }
         pill.stringValue = (isPrivate ? "● Приватная · " : "● Запись · ") + FloatingButton.elapsed(since: startedAt)
         let tint: NSColor = isPrivate ? .systemPurple : .systemRed
         pill.textColor = tint
@@ -416,7 +423,7 @@ final class TranscriptWindow: NSObject, NSWindowDelegate {
 
     // MARK: - Building the panel
 
-    private func place(_ p: NSPanel, near anchor: NSRect?) {
+    private func place(_ p: NSWindow, near anchor: NSRect?) {
         guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
         let f = screen.visibleFrame
         let size = p.frame.size
@@ -429,16 +436,13 @@ final class TranscriptWindow: NSObject, NSWindowDelegate {
         p.setFrameOrigin(origin)
     }
 
-    private func makePanel() -> NSPanel {
+    private func makePanel() -> NSWindow {
         let p = KeyPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 640),
-                         styleMask: [.titled, .closable, .resizable, .utilityWindow, .nonactivatingPanel, .fullSizeContentView],
+                         styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
                          backing: .buffered, defer: false)
-        p.level = .floating
-        p.isFloatingPanel = true
-        p.hidesOnDeactivate = false
+        p.level = .normal
         p.isReleasedWhenClosed = false
         p.sharingType = .none
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.minSize = NSSize(width: 400, height: 420)
         p.titlebarAppearsTransparent = true
         p.delegate = self
@@ -498,10 +502,13 @@ final class TranscriptWindow: NSObject, NSWindowDelegate {
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let note = iconButton("note.text", "Открыть заметку встречи", #selector(openNote))
+        let review = iconButton("waveform", "Проверить голоса…", #selector(reviewVoices))
+        review.setAccessibilityLabel("Проверить голоса")
+        reviewButton = review
         let hide = iconButton("eye.slash", "Скрыть кружок — вернуть можно из меню транскрибатора", #selector(hideButton))
         let stop = iconButton("stop.circle", "Остановить запись", #selector(stopRecording))
         stop.contentTintColor = .systemRed
-        let bar = NSStackView(views: [pillBox, updatedLabel, spacer, note, hide, stop])
+        let bar = NSStackView(views: [pillBox, updatedLabel, spacer, note, review, hide, stop])
         bar.orientation = .horizontal
         bar.spacing = 8
         bar.alignment = .centerY
@@ -684,14 +691,13 @@ final class TranscriptWindow: NSObject, NSWindowDelegate {
     func openAnswersForSnapshot() { setSheet(open: true); renderAnswers() }
 
     @objc private func openNote() { onOpenNote?() }
+    @objc private func reviewVoices() { if !isPrivate { onReview?() } }
     @objc private func stopRecording() { onStop?() }
     @objc private func hideButton() { onHide?() }
 
     /// A menu-bar app has no Edit menu, so ⌘C/⌘V/⌘X/⌘A/⌘W would go nowhere: the panel sends them
     /// to whatever has focus — the question field or the transcript.
-    private final class KeyPanel: NSPanel {
-        override var canBecomeKey: Bool { true }
-
+    private final class KeyPanel: NSWindow {
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
             guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command else {
                 return super.performKeyEquivalent(with: event)

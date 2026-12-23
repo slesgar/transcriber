@@ -54,6 +54,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// session even when only one of the two is switched on. Main thread only.
     private var axWatchersStarted = false
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        voices.install()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         log.info("app launched")
         PowerHold.resetAtLaunch()   // a crash mid-session could have left sleep disabled
@@ -67,17 +71,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return self.controller.current == nil && self.activeApp == nil && !self.prompt.isShowing
         }
         voices.onLoading = { [weak self] in self?.status.setVoiceLoading($0) }
+        voices.onNotice = { [weak self] in self?.status.setVoiceNotice($0) }
+        voices.onOffers = { [weak self] in self?.status.setOffers($0) }
         controller.beforeCapture = { [weak self] in self?.voices.interrupt() }
         controller.onPublicStop = { [weak self] dir in self?.voices.afterRecording(dir) }
         status.setOffers(!voices.muted)
         status.onOffers = { [weak self] in
             guard let self else { return }
             self.voices.muted.toggle()
-            self.status.setOffers(!self.voices.muted)
         }
         status.onReview = { [weak self] in
-            guard let self, self.controller.current == nil else { return }
-            self.voices.open()
+            guard let self, !self.controller.currentIsPrivate else { return }
+            let session = self.controller.current
+            self.voices.open(session: session, live: session != nil)
+        }
+        floating.onReview = { [weak self] in
+            guard let self, let session = self.controller.current, !self.controller.currentIsPrivate else { return }
+            self.voices.open(session: session, live: true)
         }
         status.onToggle = { [weak self] in self?.toggle() }
         status.onOpenNote = { [weak self] in self?.openNote() }
@@ -241,9 +251,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let event else { return }
         switch event {
         case .started(let app):
-            voices.interrupt()
             log.info("meeting detected in \(app)")
             if controller.current != nil || declinedApp == app { return }
+            voices.interrupt()
             guard AppDelegate.browserApps.contains(app) else {
                 showMeetingPrompt(app: app, info: nil, workContext: false)
                 return
