@@ -241,3 +241,157 @@ def test_incompatible_reviews_do_not_displace_a_stored_voice(cfg):
         review(meeting(cfg, str(day), day, vector=(0., 1.)), decision())
     assert speakers(cfg, meeting(cfg)) == ["Лера"] * 5
     assert speakers(cfg, meeting(cfg, vector=(0., 1.))) == ["Speaker 1"] * 5
+
+
+def test_mixed_labels_just_the_utterance_without_training_and_can_be_undone(cfg):
+    s = meeting(cfg, talk="Мира")
+    review(s, decision(2, "mixed", None, emb=99))
+    assert speakers(cfg, s) == ["Мира"] * 2 + ["Несколько голосов"] + ["Мира"] * 2
+    assert not cfg.voices_dir.exists()  # четыре чистых образца, для автообучения нужно пять
+    review(s)
+    assert speakers(cfg, s) == ["Мира"] * 5
+    assert VoiceLibrary(cfg.voices_dir).get("Мира").count == 5
+
+
+def test_mixed_does_not_supply_deciding_vote_or_embedding(cfg):
+    s = meeting(cfg, talk="Мира")
+    for r in s.state.records[3:]:
+        r.talk = None
+    review(s, decision(0, "mixed", None))
+    assert speakers(cfg, s) == ["Несколько голосов"] + ["Speaker 1"] * 4
+    VoiceLibrary(cfg.voices_dir).add("Лера", [[1., 0.]], "elsewhere:talk")
+    cfg.voice_min_samples = 5
+    assert speakers(cfg, s) == ["Несколько голосов"] + ["Speaker 1"] * 4
+    cfg.voice_min_samples = 4
+    assert speakers(cfg, s) == ["Несколько голосов"] + ["Лера"] * 4
+
+
+def test_mixed_does_not_block_other_clean_samples_for_auto_or_cli_learning(cfg):
+    from transcriber.cli import learn
+    s = meeting(cfg, talk="Мира")
+    s.state.records.append(Rec("sys", 20, 24, "ещё", "Speaker 1", 5, talk="Мира"))
+    s.state.embeddings.append([1., 0.])
+    s.state.speaker_of_emb.append(0)
+    s.save_state()
+    review(s, decision(0, "mixed", None))
+    speakers(cfg, s)
+    assert VoiceLibrary(cfg.voices_dir).get("Мира").count == 5
+    assert learn(cfg, s.meta.id, {"Speaker 1": "Лера"}) == [("Лера", "Speaker 1", 5)]
+
+
+@pytest.mark.parametrize("source", ["a:talk", "a:Speaker 1"])
+def test_late_mixed_quarantines_only_matching_source_and_vector_in_memory(cfg, source):
+    cfg.voice_match_similarity = .6
+    a = meeting(cfg, "a", 1, vector=(1.234, 0.123))
+    review(a, decision(0, "mixed", None))
+    lib = VoiceLibrary(cfg.voices_dir)
+    lib.add("Мира", [[1.234, 0.123], [0., 1.]], source)
+    path = lib.path_of("Мира")
+    original = path.read_bytes()
+    assert speakers(cfg, meeting(cfg)) == ["Speaker 1"] * 5
+    assert speakers(cfg, meeting(cfg, vector=(0., 1.))) == ["Мира"] * 5
+    assert path.read_bytes() == original
+    review(a)
+    assert speakers(cfg, meeting(cfg)) == ["Мира"] * 5
+    review(a, decision(0, "mixed", None))
+    lib.add("Лера", [[1.234, 0.123]], "other:talk")
+    assert speakers(cfg, meeting(cfg)) == ["Лера"] * 5
+
+
+def test_mixed_does_not_leak_into_private_or_injected_runs(cfg):
+    s = meeting(cfg)
+    review(s, decision(0, "mixed", None))
+    assert speakers(cfg, s, private=True) == ["Speaker 1"] * 5
+    assert speakers(cfg, s, library=VoiceLibrary(cfg.voices_dir)) == ["Speaker 1"] * 5
+
+
+def test_tile_change_is_a_warning_and_needs_confirmation_for_autolearn(cfg):
+    s = meeting(cfg)
+    spans = [(0., 1., "Лера"), (1., 4., "Мира"), (4., 20., "Мира")]
+    assert speakers(cfg, s, timeline=spans) == ["Мира"] * 5
+    assert [r.possible_mix for r in s.state.records] == [True, False, False, False, False]
+    assert not cfg.voices_dir.exists()
+    review(s, decision(0, "correct", "Мира"))
+    assert speakers(cfg, s, timeline=spans) == ["Мира"] * 5
+    assert VoiceLibrary(cfg.voices_dir).get("Мира").count == 5
+
+
+def test_simultaneous_active_tiles_warn_on_live_and_final_records(cfg, vault):
+    cfg.vault_root = vault
+    s = meeting(cfg)
+    s.mic_pcm.touch()
+    s.sys_pcm.touch()
+    rows = [{"t": t, "participants": [{"name": n, "active": True} for n in names]}
+            for t, names in [(0, ["Мира", "Лера"]), (4, ["Мира"])]]
+    (s.dir / "talk.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    pipe = Pipeline(cfg, s, FakeAsr(), FakeEmbedder(), lambda: fake_prob)
+    live = Rec("sys", 0, 4, "текст", "Speaker 1")
+    pipe._place("sys", live, None, None)
+    assert live.possible_mix
+    s.state.records.pop()
+    pipe.finalize()
+    assert [r.possible_mix for r in Session.load(s.dir).state.records] == [True] + [False] * 4
+
+
+def test_suspect_votes_alone_cannot_train_a_clean_cluster(cfg):
+    s = meeting(cfg)
+    for i in range(3):
+        s.state.records.append(Rec("sys", 20+i*4, 24+i*4, "да", "Speaker 1", i+5,
+                                   talk="Мира", possible_mix=True))
+        s.state.embeddings.append([1., 0.])
+        s.state.speaker_of_emb.append(0)
+    assert speakers(cfg, s) == ["Мира"] * 8
+    assert not cfg.voices_dir.exists()
+
+
+def test_every_sample_mixed_and_no_mic_label_leak(cfg):
+    s = meeting(cfg, talk="Мира")
+    review(s, *(decision(i, "mixed", None) for i in range(5)))
+    s.state.records.append(Rec("mic", 0, 4, "текст", "Me", 0))
+    assert speakers(cfg, s) == ["Несколько голосов"] * 5 + ["Me"]
+    assert not s.state.speaker_names
+    assert not cfg.voices_dir.exists()
+
+
+def test_previous_mix_not_used_for_guest_on_mic(cfg):
+    cfg.owner_name = "Юна"
+    cfg.owner_min_samples = 1
+    cfg.owner_autolearn = False
+    a = meeting(cfg, "a", 1)
+    review(a, decision(0, "mixed", None))
+    lib = VoiceLibrary(cfg.voices_dir)
+    lib.add("Мира", [[1., 0.]], "a:talk")
+    lib.add("Юна", [[0., 1.]], "a:mic")
+    s = meeting(cfg)
+    s.state = State(mic_embeddings=[[0., 1.]] * 4 + [[1., 0.]] * 4,
+                    records=[Rec("mic", i*4, i*4+4, "да", "Me", i) for i in range(8)])
+    assert "Мира" not in speakers(cfg, s)
+    review(a)
+    assert "Мира" in speakers(cfg, s)
+
+
+def test_mixed_overlap_does_not_train_or_relabel_the_neighbor(cfg):
+    from transcriber.cli import learn
+    s = meeting(cfg, talk="Мира")
+    s.state.records[0].end = 5
+    s.state.records[2].start = 7
+    s.save_state()
+    review(s, decision(1, "mixed", None))
+    labels = speakers(cfg, s)
+    assert labels[1] == "Несколько голосов" and labels.count("Несколько голосов") == 1
+    assert labels[3:] == ["Speaker 1"] * 2
+    assert learn(cfg, s.meta.id, {"Speaker 1": "Лера"}) == [("Лера", "Speaker 1", 2)]
+
+
+def test_mixed_resegmentation_excludes_confirmed_and_stored_clips_but_not_touching(cfg):
+    cfg.voice_min_samples = 1
+    a = meeting(cfg, "a", 1, talk="Мира")
+    a.state.records[0].end = 5
+    a.save_state()
+    review(a, decision(0, end=5), decision(0, "mixed", None, start=1, end=4))
+    assert "Несколько голосов" not in speakers(cfg, a)
+    assert not cfg.voices_dir.exists()
+    VoiceLibrary(cfg.voices_dir).add("Лера", [[1., 0.]], "a:talk")
+    assert speakers(cfg, meeting(cfg)) == ["Speaker 1"] * 5
+    review(a, decision(1), decision(0, "mixed", None, start=1, end=4))
+    assert speakers(cfg, meeting(cfg)) == ["Лера"] * 5

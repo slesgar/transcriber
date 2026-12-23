@@ -9,6 +9,7 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
     private(set) var window: NSWindow?
     private var cards = [VoiceCard]()
     private var index = 0
+    private var previousQueue: [Int: [VoiceCard]] = [:]
     private var correcting = false
     private var current: VoiceCard? { index < cards.count ? cards[index] : nil }
     private var player: AVAudioPlayer?
@@ -23,6 +24,7 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
     func show(_ cards: [VoiceCard]) {
         self.cards = cards
         index = 0
+        previousQueue.removeAll()
         let panel = (window as? ReviewPanel) ?? ReviewPanel(
             contentRect: NSRect(x: 0, y: 0, width: 448, height: 406),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -55,6 +57,7 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
         window = nil
         cards.removeAll()
         index = 0
+        previousQueue.removeAll()
         name.removeAllItems()
         name.stringValue = ""
         onClose?()
@@ -73,6 +76,7 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
 
     @objc private func correct() { save(.correct) }
     @objc private func reject() { save(.wrong) }
+    @objc private func mixed() { save(.mixed) }
     @objc private func skip() { save(.skip) }
     @objc private func changeName() { render(edit: true) }
     @objc private func back() { render() }
@@ -92,7 +96,12 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
         stop()
         guard VoiceReview.valid(card) else { render(); return }
         do {
-            try VoiceReview.save(answer, for: card)
+            let next = try VoiceReview.save(answer, for: card)
+            if answer == .mixed {
+                // Пересекающиеся карточки могут исчезнуть из очереди до отмены.
+                previousQueue[index] = Array(cards.dropFirst(index + 1))
+                if let next { cards.insert(next, at: index + 1) }
+            }
             index += 1
             render(direction: answer == .wrong ? -1 : 1)
         } catch {
@@ -107,6 +116,9 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
         do {
             try VoiceReview.undo(cards[index - 1])
             index -= 1
+            if let tail = previousQueue.removeValue(forKey: index) {
+                cards.replaceSubrange((index + 1)..., with: tail)
+            }
             render(direction: -1)
         } catch {
             fail("Не удалось отменить ответ. Попробуй ещё раз.")
@@ -187,7 +199,7 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
         undoButton.isEnabled = index > 0
         undoButton.toolTip = "Отменить последний ответ (⌘Z)"
         let count = min(index + 1, cards.count)
-        let counter = label(root, "\(count) из \(cards.count)", 290, 15, 134, 18, 13, .medium)
+        let counter = label(root, "\(count) из \(cards.count)", 330, 15, 94, 18, 13, .medium)
         counter.alignment = .right
         counter.textColor = .secondaryLabelColor
         message.frame = NSRect(x: 12, y: 378, width: 424, height: 20)
@@ -212,6 +224,10 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
             return
         }
 
+        let mix = button(root, "Несколько голосов  ↑", #selector(mixed), 130, 9, 192, 28)
+        mix.toolTip = "Исключить отрывок из обучения и по возможности предложить другой"
+        mix.setAccessibilityLabel("В отрывке несколько голосов")
+        mix.contentTintColor = card.possibleMix ? .systemOrange : .labelColor
         let meeting = label(face, "\(card.title)   ·   \(duration(card.start))", 20, 18, 368, 20, 13)
         meeting.lineBreakMode = .byTruncatingMiddle
         meeting.textColor = .secondaryLabelColor
@@ -276,6 +292,10 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
             message.stringValue = "Пробел — включить или остановить звук"
         }
         button(root, "Пропустить  ↓", #selector(skip), correcting ? 291 : 146, 341, 156, 30)
+        if card.possibleMix {
+            message.stringValue = "Возможно, здесь говорят несколько человек"
+            message.textColor = .labelColor
+        }
         if !correcting { window.makeFirstResponder(nil) }
         if direction != 0, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             let spring = CASpringAnimation(keyPath: "transform.translation.x")
@@ -395,6 +415,7 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
             switch event.specialKey {
             case .leftArrow where !r.correcting && r.current?.proposed != nil: r.changeName()
             case .rightArrow where !r.correcting && r.current?.proposed != nil: r.correct()
+            case .upArrow: r.mixed()
             case .downArrow: r.skip()
             default:
                 if event.characters == " " { r.toggleAudio() }

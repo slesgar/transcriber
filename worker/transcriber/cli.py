@@ -73,6 +73,7 @@ from .daemon import Daemon
 from .echo import is_acoustic_residue, is_echo, is_residue
 from .firstrun import Answers, ask, init_data_dir
 from .models import Models, load_models
+from .reviewed import mixed_indices
 from .pipeline import Pipeline, drop_repeated_mic_residue, recluster_records
 from .quality import junk_reason, prompt_vocabulary, strip_leak_prefix
 from .speakers import label
@@ -180,7 +181,7 @@ def _refinalize(cfg: Config, session_id: str) -> Path:
     # и шаблоны могли поменяться — ровно та же логика, что на финализации
     talk = TalkFile(cfg.sessions_dir / session_id / "talk.jsonl")
     recluster_records(cfg, st, private=session.meta.private, timeline=talk.timeline,
-                      session_id=session_id)
+                      session_id=session_id, activity=talk.activity)
     participants = [] if session.meta.private else talk.participants(cfg.talk_bot_patterns)
     p = write_raw(cfg, session, f"финализирован повторно {datetime.now().strftime('%H:%M')}", participants)
     update_stub_participants(cfg, session, participants)
@@ -329,12 +330,13 @@ def learn(cfg: Config, session_id: str, mapping: dict[str, str]) -> list[tuple[s
     if session.meta.private:
         raise ValueError(f"{session_id}: сессия приватная — голоса из неё в библиотеку не берём")
     st = session.state
+    excluded = mixed_indices(session.dir, st)
     known = sorted({label(c) for c in st.speaker_of_emb} | set(st.speaker_names.values()))
     plan: list[tuple[str, str, list[list[float]]]] = []
     for text, name in mapping.items():
         cluster = cluster_of_label(st, text)
         embs = [st.embeddings[i] for i, c in enumerate(st.speaker_of_emb[:len(st.embeddings)])
-                if int(c) == cluster] if cluster is not None else []
+                if int(c) == cluster and i not in excluded] if cluster is not None else []
         if not embs:
             raise ValueError(f"{session_id}: метки {text!r} в сессии нет; есть {', '.join(known) or '—'}")
         plan.append((text, name, embs))

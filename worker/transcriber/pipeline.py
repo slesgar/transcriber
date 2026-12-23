@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import datetime
 from typing import Callable
 
@@ -14,10 +15,10 @@ from .echo import drop_repeated_residue, is_acoustic_residue, is_echo, is_residu
 from .owner import ME, learn_owner, owner_mature, relabel_mic
 from .pcm import PcmReader, read_range
 from .quality import junk_reason, prompt_vocabulary, strip_leak_prefix
-from .reviewed import reviewed_voices
+from .reviewed import MIXED_LABEL, Blocked, reviewed_voices, without_mixed
 from .session import Rec, Session, State
 from .speakers import OnlineClusterer, absorb_small_clusters, label, recluster, speaker_index, split_by_names
-from .talk import MIN_SHARE, Span, TalkFile, is_bot, is_room, is_shared, span_share, speaker_for_span
+from .talk import MIN_SHARE, Span, TalkFile, is_bot, is_room, is_shared, possible_mix, span_share, speaker_for_span
 from .vad import Segmenter
 from .agent_qa import write_agent_qa_safely
 from .vault import ensure_stub, update_stub_participants, write_raw
@@ -154,7 +155,7 @@ def talk_autolearn(cfg: Config, st: State, votes: dict[int, tuple[str, float]], 
 
 
 def _label_mic(cfg: Config, st: State, lib: VoiceLibrary | None, names: dict[int, str],
-               private: bool, session_id: str) -> None:
+               private: bool, session_id: str, blocked: Blocked) -> None:
     """Микрофон: учим профиль владельца, затем — если ему уже можно верить — отделяем гостей.
 
     Учимся ДО проверки зрелости, чтобы чистое аудио этой же встречи тоже считалось. Приватная
@@ -162,6 +163,7 @@ def _label_mic(cfg: Config, st: State, lib: VoiceLibrary | None, names: dict[int
     """
     if lib is not None and not private:
         learn_owner(cfg, st, session_id, private, lib)
+        lib = without_mixed(lib, blocked)
         if owner_mature(cfg, lib):
             # метки гостей идут после ВСЕХ живых меток sys: часть sys-реплик может быть без эмбеддинга
             # (короткие), и их «Speaker N» не видны в speaker_of_emb — иначе гость получит чужую метку
@@ -238,9 +240,21 @@ def drop_repeated_mic_residue(cfg: Config, st: State) -> int:
     return len(dropped)
 
 
+def _without_embeddings(st: State, exclude: set[int]) -> State:
+    """Временный набор для сопоставления или обучения. Исходные индексы остаются на диске."""
+    if not exclude:
+        return st
+    keep = [i for i in range(len(st.embeddings)) if i not in exclude]
+    index = {i: j for j, i in enumerate(keep)}
+    return replace(st, embeddings=[st.embeddings[i] for i in keep],
+                   speaker_of_emb=[st.speaker_of_emb[i] for i in keep],
+                   records=[replace(r, emb=index[r.emb]) for r in st.records
+                            if r.channel == "sys" and r.emb in index])
+
+
 def recluster_records(cfg: Config, st: State, library: VoiceLibrary | None = None,
                       private: bool = False, timeline: list[Span] | None = None,
-                      session_id: str | None = None) -> None:
+                      session_id: str | None = None, activity: list[Span] | None = None) -> None:
     """Глобальная перекластеризация по всем эмбеддингам сессии + перелейблинг sys-реплик.
 
     Общая для finalize() и `transcriber refinalize`, поэтому вынесена из класса.
@@ -255,10 +269,13 @@ def recluster_records(cfg: Config, st: State, library: VoiceLibrary | None = Non
     остаются «Speaker N» — приватный разговор не должен опознаваться по рабочим голосам,
     попадать в библиотеку и вообще светить именами.
     """
-    if len(st.embeddings) >= 2:
-        st.speaker_of_emb = recluster_embeddings(cfg, st)
-    if private:
-        st.speaker_names = {}
+    lib: VoiceLibrary | None = None
+    answers, blocked = {}, {}
+    if not private:
+        lib = library if library is not None else VoiceLibrary(cfg.voices_dir, cfg.voice_match_similarity)
+        matching = lib
+        if library is None and session_id:
+            answers, matching, blocked = reviewed_voices(cfg, session_id, st, lib)
     spans: list[Span] = [] if private else list(timeline or [])
     if spans:
         # пересчитываем по всей ленте: во время записи хвост talk.jsonl ещё не был дописан
@@ -266,28 +283,43 @@ def recluster_records(cfg: Config, st: State, library: VoiceLibrary | None = Non
             if r.channel == "sys":
                 r.talk = speaker_for_span(spans, r.start, r.end, MIN_SHARE,
                                           cfg.talk_room_patterns, cfg.talk_bot_patterns, cfg.talk_shared_names)
-        split_merged_clusters(cfg, st)
-    votes = {} if private else talk_vote(st)
+                r.possible_mix = possible_mix(activity or spans, r.start, r.end, cfg.talk_bot_patterns)
+    excluded = {i for i, answer in answers.items() if answer.overlaps_mix}
+    clean = _without_embeddings(st, excluded)
+    if len(clean.embeddings) >= 2:
+        clean.speaker_of_emb = recluster_embeddings(cfg, clean)
+    if spans:
+        split_merged_clusters(cfg, clean)
+    if excluded:
+        # Сохраняем индексы исходных отпечатков для повторной финализации и отмены.
+        labels = iter(clean.speaker_of_emb)
+        st.speaker_of_emb = [st.speaker_of_emb[i] if i in excluded else next(labels)
+                             for i in range(len(st.embeddings))]
+    votes = {} if private else talk_vote(clean)
     names: dict[int, str] = {c: name for c, (name, _agreement) in votes.items()}
-    lib: VoiceLibrary | None = None
-    answers = {}
     if not private:
-        lib = library if library is not None else VoiceLibrary(cfg.voices_dir, cfg.voice_match_similarity)
-        matching = lib
-        if library is None and session_id:
-            answers, matching = reviewed_voices(cfg, session_id, st, lib)
         taken = set(names.values())
-        for cluster, name in name_clusters(cfg, st, matching).items():
+        for cluster, name in name_clusters(cfg, clean, matching).items():
             if cluster not in names and name not in taken:
                 names[cluster] = name
         # Человек проверил только одну реплику. При конфликте не учим весь спорный кластер.
         for emb, answer in answers.items():
+            if answer.overlaps_mix:
+                continue
             cluster = st.speaker_of_emb[emb]
             if cluster in votes and answer.conflicts(votes[cluster][0]):
                 del votes[cluster]
-        talk_autolearn(cfg, st, votes, session_id or "")
+        confirmed = {i for i, answer in answers.items() if answer.name}
+        suspect = {r.emb for r in st.records if r.channel == "sys" and r.possible_mix and r.emb is not None}
+        training = clean
+        if suspect - confirmed - excluded:
+            training = _without_embeddings(st, excluded | (suspect - confirmed))
+            # Плитки сомнительных отрывков не должны давать имя для обучения остальных.
+            votes = {c: vote for c, vote in talk_vote(training).items()
+                     if c in votes and vote[0] == votes[c][0]}
+        talk_autolearn(cfg, training, votes, session_id or "")
     st.speaker_names = {str(c): names[c] for c in sorted(names)}
-    _label_mic(cfg, st, lib, names, private, session_id or "")
+    _label_mic(cfg, st, lib, names, private, session_id or "", blocked)
     if not st.embeddings:
         return
 
@@ -296,10 +328,13 @@ def recluster_records(cfg: Config, st: State, library: VoiceLibrary | None = Non
         return names.get(cluster) or label(cluster)
 
     sys_recs = [r for r in sorted(st.records, key=lambda r: r.start) if r.channel == "sys"]
-    first_emb = next((r for r in sys_recs if r.emb is not None), None)
+    first_emb = next((r for r in sys_recs if r.emb is not None and r.emb not in excluded), None)
     # короткая реплика до первой опознанной наследует её метку, а не «Speaker 1» вслепую
     last = speaker_of(first_emb.emb) if first_emb is not None else label(0)
     for r in sys_recs:
+        if r.emb in excluded:
+            r.speaker = MIXED_LABEL if answers[r.emb].mixed else last
+            continue
         if r.emb is not None:
             r.speaker = speaker_of(r.emb)
             last = r.speaker
@@ -525,6 +560,8 @@ class Pipeline:
             st.pending_mic.append(rec)   # живая метка остаётся «Me»: имена гостям раздаст пост-обработка
             return
         rec.talk = self.talk_name(rec.start, rec.end)
+        if not self.s.meta.private:
+            rec.possible_mix = possible_mix(self.talk.activity, rec.start, rec.end, self.cfg.talk_bot_patterns)
         audio = self._segment_audio(block, seg) if seg is not None else np.zeros(0, dtype=np.float32)
         if len(audio) >= int(self.cfg.min_embed_s * self.cfg.sample_rate):
             emb = self.embed(audio)
@@ -617,7 +654,7 @@ class Pipeline:
         drop_repeated_mic_residue(self.cfg, st)
         self.talk.refresh()
         recluster_records(self.cfg, st, private=self.s.meta.private, timeline=self.talk.timeline,
-                          session_id=self.s.meta.id)
+                          session_id=self.s.meta.id, activity=self.talk.activity)
         st.status = "finalized"
         participants = self.talk_participants()
         write_raw(self.cfg, self.s, f"финализирован {datetime.now().strftime('%H:%M')}", participants)
