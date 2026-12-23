@@ -9,6 +9,33 @@ final class VoiceReviewCoordinator {
     var onNotice: (String?) -> Void = { _ in }
     var onOffers: (Bool) -> Void = { _ in }
 
+    private var refill: UUID?
+
+    init() {
+        review.onEmpty = { [weak self] in self?.loadMore() }
+        review.onClose = { [weak self] in self?.refill = nil }
+    }
+
+    private func loadMore() {
+        guard review.needsCards, refill == nil else { return }
+        let live = review.liveSession
+        let finishing = review.finishing
+        let token = UUID()
+        refill = token
+        queue.async { [weak self] in
+            let pending = finishing.map(Self.isProcessing) == true
+            let more: [VoiceCard]
+            if let live { more = VoiceReview.liveCards(in: live) }
+            else if pending { more = [] }
+            else { more = Self.recent(in: AppPaths.sessions, startingWith: finishing) }
+            DispatchQueue.main.async {
+                guard let self, self.refill == token else { return }
+                self.refill = nil
+                if !pending { self.review.append(more) }
+            }
+        }
+    }
+
     func install() {
         reminder.onMute = { [weak self] in self?.muted = true }
         reminder.install()
@@ -47,6 +74,11 @@ final class VoiceReviewCoordinator {
     }
 
     func afterRecording(_ dir: SessionDir) {
+        if review.liveSession == dir {
+            refill = nil
+            review.finishRecording(dir)
+            return
+        }
         interrupt()
         lastStop = (dir, Date())
         guard !muted else { return }
@@ -56,6 +88,7 @@ final class VoiceReviewCoordinator {
 
     /// The worker finalizes asynchronously. Abandon stalled sessions instead of waking forever.
     func tick() {
+        loadMore()
         guard let since = waitingSince else { return }
         guard Date().timeIntervalSince(since) < Self.invitationLifetime else {
             cancelOffer()
@@ -93,7 +126,7 @@ final class VoiceReviewCoordinator {
 
     func open(session: SessionDir? = nil, live: Bool = false) {
         guard !live || session != nil else { return }
-        if let window = review.window, !live {
+        if let window = review.window, !live || review.liveSession == session {
             NSApp.activate()
             window.makeKeyAndOrderFront(nil)
             return
@@ -110,9 +143,11 @@ final class VoiceReviewCoordinator {
         onLoading(true)
         queue.async { [weak self] in
             let processing = !live && target.map(Self.isProcessing) == true
-            let cards = processing ? [] : target.map {
-                live ? VoiceReview.liveCards(in: $0) : VoiceReview.cards(in: $0)
-            } ?? Self.recent(in: AppPaths.sessions)
+            let cards: [VoiceCard]
+            if processing { cards = [] }
+            else if live, let target { cards = VoiceReview.liveCards(in: target) }
+            else { cards = Self.recent(in: AppPaths.sessions, startingWith: target) }
+            let waitForSpeech = live && target.map(VoiceReview.permitsReview) == true
             DispatchQueue.main.async {
                 guard let self, self.request == token else { return }
                 self.request = nil
@@ -123,7 +158,7 @@ final class VoiceReviewCoordinator {
                 }
                 self.cancelOffer()
                 self.lastStop = nil
-                if !cards.isEmpty { self.review.show(cards) }
+                if !cards.isEmpty || waitForSpeech { self.review.show(cards, live: live ? target : nil) }
                 else { self.onNotice(live ? "Пока нет новых реплик" : "Нет голосов для проверки") }
             }
         }
@@ -133,7 +168,12 @@ final class VoiceReviewCoordinator {
         !dir.isPrivate() && dir.status() != "finalized"
     }
 
-    static func recent(in root: URL) -> [VoiceCard] {
+    static func recent(in root: URL, startingWith session: SessionDir? = nil) -> [VoiceCard] {
+        if let session {
+            guard VoiceReview.permitsReview(session), session.status() == "finalized" else { return [] }
+            let cards = VoiceReview.cards(in: session)
+            if !cards.isEmpty { return cards }
+        }
         let dirs = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil,
                                                                   options: .skipsHiddenFiles)) ?? []
         for url in dirs.sorted(by: {
@@ -142,7 +182,7 @@ final class VoiceReviewCoordinator {
             guard url.lastPathComponent.range(of: #"^\d{4}-\d{2}-\d{2}-\d{4}(-\d+)?$"#,
                                               options: .regularExpression) != nil else { continue }
             let dir = SessionDir(url: url)
-            guard FileManager.default.fileExists(atPath: dir.sysURL.path) else { continue }
+            guard dir != session, FileManager.default.fileExists(atPath: dir.sysURL.path) else { continue }
             let cards = VoiceReview.cards(in: dir)
             if !cards.isEmpty { return cards }
         }

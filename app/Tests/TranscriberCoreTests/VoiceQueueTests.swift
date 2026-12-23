@@ -24,7 +24,7 @@ struct VoiceQueueTests {
         let card = try #require(VoiceReviewCoordinator.recent(in: root).first)
         #expect(card.session.id == last.id)
         try VoiceReview.save(.correct, for: card)
-        let remaining = try #require(VoiceReviewCoordinator.recent(in: root).first)
+        let remaining = try #require(VoiceReviewCoordinator.recent(in: root, startingWith: last).first)
         #expect(remaining.session.id == first.id)
         try VoiceReview.save(.skip, for: remaining)
         #expect(VoiceReviewCoordinator.recent(in: root).isEmpty)
@@ -40,4 +40,58 @@ struct VoiceQueueTests {
     #expect(decide(160, 0, 448, true, false) == nil)
     #expect(decide(160, 150, 448, true, true) == nil)
     #expect(decide(12, 0, 448, true, true) == nil)
+}
+
+import AppKit
+
+@MainActor
+@Test func reviewContinuesAfterEditingAndWaitsForSpeech() throws {
+    _ = NSApplication.shared
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let participant = "Александра Константиновна Морозова"
+    let dir = try SessionStore(root: root).create(app: "manual", title: "Планы на неделю", participants: [participant])
+    let records: [[String: Any]] = (0..<5).map {
+        ["start": $0 * 4, "end": $0 * 4 + 4, "speaker": "Мира", "talk": "Мира", "emb": $0,
+         "channel": "sys", "text": "Давайте сначала обсудим планы на следующую неделю, потом перейдём к остальным вопросам."]
+    }
+    try JSONSerialization.data(withJSONObject: [
+        "status": "recording", "records": records, "speaker_of_emb": [0, 0, 0, 0, 0]
+    ]).write(to: dir.stateURL)
+    try Data(repeating: 0, count: 640_000).write(to: dir.sysURL)
+    let review = VoiceReviewWindow()
+    let panel = review.prepare([], live: dir)
+    defer { review.close() }
+    #expect(review.needsCards)
+    let cards = VoiceReview.liveCards(in: dir)
+    try #require(cards.count == 5)
+    review.append(cards)
+    func controls() -> [NSView] {
+        let views = panel.contentView?.subviews ?? []
+        return views + views.flatMap(\.subviews)
+    }
+    func press(_ part: String) throws {
+        let button = try #require(controls().compactMap { $0 as? NSButton }.first { $0.title.contains(part) })
+        button.performClick(nil)
+    }
+    try press("Неправильно")
+    let combo = try #require(controls().compactMap { $0 as? NSComboBox }.first)
+    combo.selectItem(at: 0)
+    #expect(combo.stringValue == participant)
+    let save = try #require(controls().compactMap { $0 as? NSButton }.first { $0.title == "Сохранить" })
+    #expect(combo.frame.maxY < save.frame.minY)
+    #expect(combo.frame.width == save.frame.width)
+    #expect(combo.frame.minX == save.frame.minX)
+    #expect(combo.frame.height > 0)
+    try press("Сохранить")
+    try press("Несколько голосов")
+    try press("Отменить")
+    try press("Несколько голосов")
+    for _ in 0..<3 { try press("Пропустить") }
+    #expect(review.needsCards)
+    #expect(VoiceReview.liveCards(in: dir).isEmpty)
+    #expect(review.window === panel)
+    review.close()
+    review.append(cards)
+    #expect(review.window == nil)
 }

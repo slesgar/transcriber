@@ -135,13 +135,26 @@ def _changes(cfg: Config, block: Block, seg: Segment, embed: Callable, spans: li
         across = similarity(vector(a-width, a), vector(b, b+width))
         if across is None or across >= threshold:
             continue
-        left, near_left = vector(a-width, a-half), vector(a-half, a)
-        near_right, right = vector(b, b+half), vector(b+half, b+width)
-        if any(v is None for v in (left, near_left, near_right, right)):
-            continue
-        within = min(float(left @ near_left), float(near_right @ right))
-        edge = float(near_left @ near_right)
-        if within < threshold or edge >= min(threshold, within):
+        # Для проверки устойчивости берём до двух окон с каждой стороны.
+        # Интервалы не пересекаются и не захватывают слова за границей.
+        # Короткую смену на краю по-прежнему проверяет edge_change.
+        span = min(width, (a - seg.start) / 2, (end - b) / 2)
+        if span < 1.5 * half:
+            span = half
+        # Соседняя смена может попасть в длинное окно (А–Б–А).
+        # В таком случае оставляем возможность подтвердить короткую реплику.
+        nearby = any(width <= abs(t-mid) <= 2*span for t in suspect)
+        lengths = (span, half) if span > half and nearby else (span,)
+        for size in lengths:
+            left, near_left = vector(a-2*size, a-size), vector(a-size, a)
+            near_right, right = vector(b, b+size), vector(b+size, b+2*size)
+            if any(v is None for v in (left, near_left, near_right, right)):
+                continue
+            within = min(float(left @ near_left), float(near_right @ right))
+            edge = float(near_left @ near_right)
+            if within >= threshold and edge < threshold:
+                break
+        else:
             continue
         # Пауза и смена подсветки уточняют только акустически подтверждённый разрез.
         x, y = block.map_to_original(a), block.map_to_original(b)
@@ -149,10 +162,12 @@ def _changes(cfg: Config, block: Block, seg: Segment, embed: Callable, spans: li
         after = {n for u, v, n in spans if u <= y < v}
         tile = bool(before and after and before.isdisjoint(after))
         score = within - max(across, edge) + min((b-a)/width, 1) + threshold*tile
-        candidates.append((score, i))
+        # При равных оценках уточняем стык по ближайшим к нему словам.
+        local = similarity(vector(a-half, a), vector(b, b+half))
+        candidates.append((score, -local if local is not None else -1., i))
 
     chosen = []
-    for _, i in sorted(candidates, reverse=True):
+    for _, _, i in sorted(candidates, reverse=True):
         # Даже между двумя разрезами должно хватать звука на отдельный отпечаток.
         if all(seg.words[max(i, j)-1].end - seg.words[min(i, j)].start >= width for j in chosen):
             chosen.append(i)
