@@ -19,6 +19,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var termSource: DispatchSourceSignal?
     /// `detector` is touched only on `pollQueue`; the main thread works off this snapshot.
     private let pollQueue = DispatchQueue(label: "transcriber.poll")
+    private let presenceQueue = DispatchQueue(label: "transcriber.meeting-presence", qos: .utility)
+    private var presenceBusy = false
+    private var lastPresenceCheck = Date.distantPast
+    private var rooms = JoinedRooms()
+    private var promptGeneration = 0
+    private var checkingStart: Int?
+    private var observedRoom: String?
+    private var declinedRoom: String?
+    private var pendingRoom: String?
+    private var sessionRoom: String?
+    private var spoken = Set<String>()
+    private var lastPresence = Date.distantPast
     private var activeApp: String?
     private var declinedApp: String?   // «Не сейчас» for this meeting: don't ask again until it ends
     /// Browser holding the mic with nothing meeting-like open yet — we keep looking instead of
@@ -118,7 +130,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { self?.render(state) }
         }
         controller.onError = { [weak self] message in
-            DispatchQueue.main.async { self?.status.setProblem(message) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.status.setProblem(message)
+                if self.controller.current == nil, let app = self.activeApp,
+                   Self.browserApps.contains(app), self.declinedApp != app {
+                    self.pendingBrowserApp = app
+                    self.pendingTicks = 0
+                }
+            }
         }
         installTermHandler()
         observeAudioDevices()
@@ -178,6 +198,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showIdleMeetingHint()
         recheckPendingBrowser()
         poll()
+        checkMeetingPresence()
+    }
+
+    private func checkMeetingPresence() {
+        let app = activeApp ?? controller.currentApp ?? "com.google.Chrome"
+        guard Self.browserApps.contains(app), !presenceBusy,
+              !controller.currentIsPrivate, !controller.forcePrivateNext,
+              Date().timeIntervalSince(lastPresenceCheck) >= (activeApp == nil ? 15 : 4) else { return }
+        lastPresenceCheck = Date()
+        presenceBusy = true
+        let session = controller.current
+        let micApp = activeApp
+        presenceQueue.async {
+            let rules = PrivacyRules.load()
+            var meetings: [ActiveMeeting] = []
+            if !rules.isPrivateApp(app), let pid = AXDump.pidOf(bundlePrefix: app),
+               (micApp != nil || BrowserTabs.hasWorkMeeting(forBrowser: app, hosts: rules.workHosts)) {
+                meetings = AXDump.joinedMeetings(pid: pid, hosts: rules.workHosts)
+            }
+            DispatchQueue.main.async {
+                self.presenceBusy = false
+                guard self.activeApp == micApp, self.controller.current == session, !self.controller.currentIsPrivate,
+                      !self.controller.wouldBePrivate(app: app, workContext: true) else { return }
+                guard let meeting = self.rooms.update(meetings) else { return }
+                self.observe(meeting, app: app)
+            }
+        }
+    }
+
+    private func observe(_ meeting: ActiveMeeting, app: String) {
+        guard controller.current == nil || controller.currentApp == app else { return }
+        let changed = observedRoom != meeting.key
+        if changed {
+            lastPresence = .distantPast
+            spoken.removeAll()
+            if observedRoom != nil {
+                declinedApp = nil
+                declinedRoom = nil
+            } else if declinedApp == app {
+                declinedRoom = meeting.key
+            }
+        }
+        observedRoom = meeting.key
+        lastPresence = Date()
+        if declinedRoom == meeting.key && controller.current == nil { return }
+        if let name = meeting.people.activeName { spoken.insert(name) }
+        if controller.current != nil {
+            if (controller.currentRoom ?? sessionRoom) == nil && (controller.currentTitle == nil || controller.currentTitle == meeting.info.title) {
+                controller.bindRoom(meeting.key)
+                talkObserver?.bindRoom(meeting.key, hosts: PrivacyRules.load().workHosts)
+                sessionRoom = meeting.key
+            }
+            if (controller.currentRoom ?? sessionRoom) != meeting.key {
+                guard controller.switchMeeting(app: app, info: meeting.info) else {
+                    if !prompt.isShowing {
+                        var spec = PromptPanel.meeting(appName: Self.promptName(for: app), title: meeting.info.title)
+                        spec.subtitle = "Новая запись не началась. Транскрибатор повторяет попытку."
+                        spec.primary = "Повторить"
+                        spec.secondary = "Скрыть"
+                        prompt.show(spec, onPrimary: { self.lastPresenceCheck = .distantPast; self.checkMeetingPresence() },
+                                    onSecondary: {})
+                    }
+                    return
+                }
+                prompt.dismiss()
+                stopPrompt.dismiss()
+                stopPromptMutedUntilVoice = false
+                sessionRoom = meeting.key
+                stopAXWatchers()
+            }
+            floating.updatePeople(meeting.people.participants.map(\.name), spoken: spoken.sorted())
+        } else if declinedRoom != meeting.key && declinedApp != app && checkingStart != promptGeneration && (!prompt.isShowing || pendingRoom != meeting.key) {
+            pendingRoom = meeting.key
+            showMeetingPrompt(app: app, info: meeting.info, workContext: true)
+        }
     }
 
     /// A browser keeps the mic for minutes after a call and plays sound outside calls, so neither
@@ -195,7 +290,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if stopPrompt.isShowing { stopPrompt.dismiss() }   // someone spoke again
             return
         }
-        if silent >= Self.silenceStopAfter {
+        if silent >= Self.silenceStopAfter, Date().timeIntervalSince(lastPresence) > Self.silencePromptAfter {
             log.info("silence \(Int(silent))s: stopping recording")
             stopPrompt.dismiss()
             stopRecordingKeepingMeeting(reason: .silenceAuto)
@@ -211,7 +306,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// record the same meeting would be noise.
     private func stopRecordingKeepingMeeting(reason: StopReason) {
         controller.stop(reason: reason)
-        declinedApp = activeApp
+        if reason != .silenceAuto { declinedRoom = observedRoom } else { declinedRoom = nil }
+        declinedApp = reason == .silenceAuto ? nil : activeApp
     }
 
     /// Meeting running, nothing being recorded (declined or the prompt timed out) — say so in the menu.
@@ -248,7 +344,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func handle(_ event: MeetingEvent?, activeApp: String?) {
         self.activeApp = activeApp
-        guard let event else { return }
+        let followsRoom = observedRoom != nil && !controller.currentIsPrivate &&
+            (controller.current == nil || controller.currentRoom != nil || sessionRoom != nil)
+        guard let event = JoinedRooms.resolve(event, microphoneApp: activeApp,
+            lastSeen: followsRoom ? lastPresence : nil, now: Date()) else { return }
         switch event {
         case .started(let app):
             log.info("meeting detected in \(app)")
@@ -260,6 +359,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             askBrowser(app: app)
         case .ended:
+            rooms = JoinedRooms()
+            promptGeneration += 1
+            observedRoom = nil
+            declinedRoom = nil
+            pendingRoom = nil
+            sessionRoom = nil
             log.info("meeting ended")
             declinedApp = nil
             pendingBrowserApp = nil
@@ -287,7 +392,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleBrowserState(_ state: BrowserTabs.MeetingTabState, app: String, workContext: Bool) {
-        guard controller.current == nil, declinedApp != app else { return }
+        guard activeApp == app, controller.current == nil, declinedApp != app, !prompt.isShowing, checkingStart == nil else { return }
         switch state {
         case .ready(let info):
             pendingBrowserApp = nil
@@ -330,15 +435,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// meeting name, even when the browser has already handed us one.
     private func showMeetingPrompt(app: String, info: MeetingInfo?, workContext: Bool) {
         let isPrivate = controller.wouldBePrivate(app: app, workContext: workContext)
+        promptGeneration += 1
+        let generation = promptGeneration
         let spec = isPrivate
             ? PromptPanel.privateMeeting()
             : PromptPanel.meeting(appName: AppDelegate.promptName(for: app), title: info?.title)
         let decline: () -> Void = { [weak self] in
+            self?.declinedRoom = info?.roomKey ?? self?.observedRoom
             self?.declinedApp = app
             self?.pendingBrowserApp = nil
         }
         prompt.show(spec,
-                   onPrimary: { [weak self] in self?.controller.start(app: app, info: info, workContext: workContext) },
+                   onPrimary: { [weak self] in
+                       guard let self else { return }
+                       if info?.roomKey != nil {
+                           verifyBrowserStart(app: app, info: info, generation: generation)
+                       } else {
+                           controller.start(app: app, info: info, workContext: workContext)
+                       }
+                   },
                    onSecondary: { [weak self] in
                        self?.log.info("meeting prompt: declined")
                        decline()
@@ -351,12 +466,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                        switch UnansweredPrompt.action(isPrivate: privateNow) {
                        case .start:
                            log.info("meeting prompt: unanswered \(Int(spec.timeout))s, starting")
-                           controller.start(app: app, info: info, workContext: workContext)
+                           if Self.browserApps.contains(app) {
+                               verifyBrowserStart(app: app, info: info, generation: generation)
+                           } else {
+                               controller.start(app: app, info: info, workContext: workContext)
+                           }
                        case .decline:
                            log.info("meeting prompt: unanswered \(Int(spec.timeout))s, private — not recording")
                            decline()
                        }
                    })
+    }
+
+    private func verifyBrowserStart(app: String, info: MeetingInfo?, generation: Int) {
+        checkingStart = generation
+        presenceQueue.async {
+            let rules = PrivacyRules.load()
+            let tabs = BrowserTabs.tabs(ofBrowser: app)
+            let joined = rules.isPrivateApp(app) ? [] : AXDump.pidOf(bundlePrefix: app).map {
+                AXDump.joinedMeetings(pid: $0, hosts: rules.workHosts)
+            } ?? []
+            let matching = tabs.filter { BrowserTabs.isMeeting($0, hosts: Self.meetingHosts()) }
+            DispatchQueue.main.async {
+                if self.checkingStart == generation { self.checkingStart = nil }
+                guard self.promptGeneration == generation, self.controller.current == nil else { return }
+                var selected: MeetingInfo?
+                var work = false
+                if let key = info?.roomKey {
+                    var evidence = self.rooms
+                    guard let meeting = evidence.update(joined), meeting.key == key else { return }
+                    selected = meeting.info
+                    work = true
+                } else {
+                    guard self.activeApp == app else { return }
+                    guard let tab = matching.first, Set(matching.map(\.url)).count == 1,
+                          let info, info.title.isEmpty || BrowserTabs.cleanTitle(tab.title) == info.title else {
+                        self.pendingBrowserApp = app
+                        self.pendingTicks = 0
+                        return
+                    }
+                    let title = BrowserTabs.cleanTitle(tab.title)
+                    selected = BrowserTabs.isPlaceholder(title) ? info : MeetingInfo(title: title)
+                    work = !rules.isPrivateApp(app) && BrowserTabs.isWorkMeeting(tab, hosts: rules.workHosts)
+                }
+                guard !self.controller.wouldBePrivate(app: app, workContext: work) else { return }
+                self.controller.start(app: app, info: selected, workContext: work)
+            }
+        }
     }
 
     /// The call tab usually appears a beat after the mic does (and the Automation permission may
@@ -469,18 +625,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         status.setPrivateNext(controller.forcePrivateNext)   // the start that used it also spent it
         switch state {
         case .idle:
+            sessionRoom = nil
+            lastPresence = .distantPast
             status.setRecording(false, detail: nil)   // also clears a problem glyph or a hint
             floating.hide()
-            recon?.stop()
-            recon = nil
-            talkObserver?.stop()
-            talkObserver = nil
-            axWatchersStarted = false
+            stopAXWatchers()
         case .recording(let dir):
             status.setRecording(true, detail: dir.id, private: controller.currentIsPrivate)
             showFloating(dir)
             startAXWatchers(dir)
         }
+    }
+
+    private func stopAXWatchers() {
+        recon?.stop()
+        recon = nil
+        talkObserver?.stop()
+        talkObserver = nil
+        axWatchersStarted = false
     }
 
     private func showFloating(_ dir: SessionDir) {
@@ -527,6 +689,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if talk.enabled, self.talkObserver == nil {
                     let observer = TalkObserver(pid: pid, sessionDir: dir, startedAt: startedAt)
+                    if let key = self.controller.currentRoom ?? self.sessionRoom {
+                        observer.bindRoom(key, hosts: PrivacyRules.load().workHosts)
+                    }
                     self.talkObserver = observer
                     observer.start()
                 }

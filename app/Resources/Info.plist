@@ -6,12 +6,13 @@
 <key>CFBundleDisplayName</key><string>Транскрибатор</string>
 <key>CFBundleExecutable</key><string>Transcriber</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.8.2</string>
-<key>CFBundleVersion</key><string>10</string>
+<key>CFBundleShortVersionString</key><string>0.9.0</string>
+<key>CFBundleVersion</key><string>11</string>
 <key>LSMinimumSystemVersion</key><string>14.2</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSMicrophoneUsageDescription</key><string>Транскрибатор пишет вашу речь на встречах.</string>
 <key>NSAppleEventsUsageDescription</key><string>Транскрибатор спрашивает у браузера название встречи в открытой вкладке.</string>
 <key>NSAudioCaptureUsageDescription</key><string>Транскрибатор пишет речь собеседников из Толка и Zoom.</string>
+<key>NSCalendarsFullAccessUsageDescription</key><string>Показать плановую длительность текущей встречи из календаря Mac.</string>
 </dict></plist>

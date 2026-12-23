@@ -43,25 +43,14 @@ def _load(d: Path) -> Session | None:
         return None
 
 
-def _meta_fits(d: Path, title: str, started_at: datetime) -> bool:
-    """Дешёвый отсев по meta.json до чтения state и сайдкара: название, приватность, порядок."""
-    from .session import Meta
-    from .vault import title_of
-
-    try:
-        meta = Meta.from_dict(json.loads((d / "meta.json").read_text()))
-    except Exception:  # noqa: BLE001
-        return False
-    return not meta.private and title_of(meta) == title and meta.started_at < started_at
-
-
 def find_previous(cfg: Config, session: Session) -> Session | None:
     """Предыдущая часть той же встречи или None.
 
-    Кандидат: та же папка сессий, то же название (не умолчание), не приватная, финализирована,
+    Кандидат: та же комната (при отсутствии ключа — то же название), не приватная, финализирована,
     ещё никем не продолжена, началась раньше, а кончилась не раньше чем за ``continue_gap_min``
     минут до старта этой. Из нескольких — самая поздняя.
     """
+    from .session import Meta
     from .vault import default_title, title_of
 
     if cfg.continue_gap_min <= 0 or session.meta.private:
@@ -70,10 +59,27 @@ def find_previous(cfg: Config, session: Session) -> Session | None:
     if title == default_title(session.meta):
         return None
     best: Session | None = None
+    last_other_room: datetime | None = None
     for d in sorted(cfg.sessions_dir.iterdir()):
         if d.name == session.dir.name or not d.is_dir() or not (d / "meta.json").exists():
             continue
-        if not _meta_fits(d, title, session.meta.started_at):
+        try:
+            meta = Meta.from_dict(json.loads((d / "meta.json").read_text()))
+        except (ValueError, TypeError, KeyError, OSError, AttributeError, OverflowError):
+            continue
+        if meta.started_at >= session.meta.started_at:
+            continue
+        if session.meta.room_key and meta.room_key and meta.room_key != session.meta.room_key:
+            if last_other_room is None or meta.started_at > last_other_room:
+                last_other_room = meta.started_at
+            continue
+        if meta.private:
+            if session.meta.room_key and (last_other_room is None or meta.started_at > last_other_room):
+                last_other_room = meta.started_at
+            continue
+        if not (session.meta.room_key and meta.room_key) and title_of(meta) != title:
+            if session.meta.room_key and (last_other_room is None or meta.started_at > last_other_room):
+                last_other_room = meta.started_at
             continue
         prev = _load(d)
         if prev is None or prev.state.status != "finalized":
@@ -85,6 +91,8 @@ def find_previous(cfg: Config, session: Session) -> Session | None:
             continue
         if best is None or prev.meta.started_at > best.meta.started_at:
             best = prev
+    if best and last_other_room and best.meta.started_at < last_other_room:
+        return None
     return best
 
 

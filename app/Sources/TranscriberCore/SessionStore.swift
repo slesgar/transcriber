@@ -52,7 +52,7 @@ public final class SessionStore {
     /// The key is absent unless it is true — an old worker reading a normal session sees the meta
     /// it has always seen.
     public func create(app: String, title: String, participants: [String], now: Date = Date(),
-                       private isPrivate: Bool = false) throws -> SessionDir {
+                       private isPrivate: Bool = false, roomKey: String? = nil) throws -> SessionDir {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let base = Self.idFormatter.string(from: now)
         var id = base
@@ -70,6 +70,7 @@ public final class SessionStore {
             "title": title,
             "participants": participants,
         ]
+        if !isPrivate { meta["room_key"] = roomKey }
         if isPrivate { meta["private"] = true }
         let data = try JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .withoutEscapingSlashes])
         try data.write(to: dir.metaURL, options: .atomic)

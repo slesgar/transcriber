@@ -217,6 +217,19 @@ public final class TalkObserver {
     private var stopRequested = false
     private var finished = false
     private var _lastSnapshot: TalkSnapshot?
+    private var room: (key: String, hosts: [String])?
+
+    public func bindRoom(_ key: String, hosts: [String]) {
+        lock.lock()
+        room = (key, hosts)
+        lock.unlock()
+    }
+
+    private var targetRoom: (key: String, hosts: [String])? {
+        lock.lock()
+        defer { lock.unlock() }
+        return room
+    }
 
     /// `startedAt` is the start of the *session*, so `t` lines up with the audio the worker
     /// transcribes.
@@ -260,15 +273,26 @@ public final class TalkObserver {
     private func step() {
         guard !finished, !isStopped else { finish(); return }
         let begun = Date()
-        let text = AXDump.dump(pid: pid, maxNodes: Self.maxNodes, maxDepth: Self.maxDepth)
-        let elapsed = Date().timeIntervalSince(begun)
-        guard !text.hasPrefix("accessibility not granted") else {
-            log.warn("talk observer: accessibility not granted, stopping")
-            finish()
-            return
+        let target = targetRoom
+        let snapshot: TalkSnapshot?
+        if let target {
+            snapshot = AXDump.joinedMeetings(pid: pid, hosts: target.hosts)
+                .first { $0.key == target.key }?.people
+        } else {
+            let text = AXDump.dump(pid: pid, maxNodes: Self.maxNodes, maxDepth: Self.maxDepth)
+            guard !text.hasPrefix("accessibility not granted") else {
+                log.warn("talk observer: accessibility not granted, stopping")
+                finish()
+                return
+            }
+            snapshot = TalkSnapshot.parse(text)
         }
-        samples += 1
-        record(TalkSnapshot.parse(text), at: Date())
+        let elapsed = Date().timeIntervalSince(begun)
+        guard !isStopped else { finish(); return }
+        if targetRoom?.key == target?.key {
+            samples += 1
+            record(snapshot, at: Date())
+        }
         let interval: TimeInterval = elapsed < Self.fastSample ? Self.fastInterval
             : (elapsed <= Self.slowSample ? Self.mediumInterval : Self.slowInterval)
         queue.asyncAfter(deadline: .now() + interval) { [weak self] in self?.step() }

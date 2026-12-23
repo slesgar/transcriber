@@ -106,6 +106,8 @@ public final class TapCapture {
         }
     }
 
+    public func atChunkBoundary(_ action: () -> Void) { queue.sync(execute: action) }
+
     public func stop() {
         if let p = procID, aggregateID != kAudioObjectUnknown {
             check("AudioDeviceStop", AudioDeviceStop(aggregateID, p))

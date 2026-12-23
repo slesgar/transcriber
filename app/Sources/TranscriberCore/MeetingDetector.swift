@@ -15,12 +15,13 @@ public final class MeetingDetector {
 
     private let apps: [String]
     private let lister: () -> [AudioProcess]
+    public static let defaultEndGrace: TimeInterval = 60
     private let endGrace: TimeInterval
     public private(set) var activeApp: String?
     private var micLostAt: Date?
 
     public init(apps: [String] = MeetingDetector.defaultApps, lister: @escaping () -> [AudioProcess],
-                endGrace: TimeInterval = 60) {
+                endGrace: TimeInterval = MeetingDetector.defaultEndGrace) {
         self.apps = apps
         self.lister = lister
         self.endGrace = endGrace
