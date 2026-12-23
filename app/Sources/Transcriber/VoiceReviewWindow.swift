@@ -27,6 +27,7 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
             contentRect: NSRect(x: 0, y: 0, width: 448, height: 406),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         panel.title = "Проверка голосов"
+        panel.level = .normal
         panel.sharingType = .none
         panel.isReleasedWhenClosed = false
         panel.delegate = self
@@ -34,7 +35,7 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
         window = panel
         render()
         panel.center()
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         panel.makeKeyAndOrderFront(nil)
         privacyTimer?.invalidate()
         let check = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -238,12 +239,16 @@ final class VoiceReviewWindow: NSObject, NSWindowDelegate {
         clock.stringValue = duration(ceil(card.end - card.start))
         face.addSubview(clock)
 
-        let quote = label(face, card.text, 24, 152, 360, 55, 14)
+        let quote = label(face, card.text, 24, card.live ? 144 : 152, 360, 55, 14)
         quote.textColor = .secondaryLabelColor
         quote.usesSingleLineMode = false
         quote.lineBreakMode = .byWordWrapping
         quote.cell?.truncatesLastVisibleLine = true
         quote.maximumNumberOfLines = 3
+        if card.live {
+            label(face, "Слушай в наушниках, чтобы микрофон не записал звук.",
+                  12, 199, 384, 18, 12, .medium).textColor = .secondaryLabelColor
+        }
 
         if correcting || card.proposed == nil {
             name.frame = NSRect(x: 24, y: 225, width: 224, height: 32)

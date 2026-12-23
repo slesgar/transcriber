@@ -8,9 +8,10 @@ public struct VoiceCard: Equatable {
     public let proposed: String?
     public let choices: [String]
     public let text: String
+    public let live: Bool
 
     public init(session: SessionDir, start: Double, end: Double, title: String,
-                proposed: String?, choices: [String], text: String) {
+                proposed: String?, choices: [String], text: String, live: Bool = false) {
         self.session = session
         self.start = start
         self.end = end
@@ -18,6 +19,7 @@ public struct VoiceCard: Equatable {
         self.proposed = proposed
         self.choices = choices
         self.text = text
+        self.live = live
     }
 }
 
@@ -93,29 +95,36 @@ public enum VoiceReview {
         return value
     }
 
-    private static func select(_ session: SessionDir, meta: Meta, state: State, samples: Int) -> [Candidate] {
+    private static func candidates(_ session: SessionDir, meta: Meta, state: State,
+                                   samples: Int, live: Bool) -> [Candidate] {
         let records = state.records.filter { $0.channel == "sys" && $0.speaker != "Me" }
         let names = (meta.participants ?? []) + records.flatMap { [$0.speaker, $0.talk] }.compactMap { $0 }
         let choices = Set(names.compactMap(name)).sorted()
         let title = meta.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let candidates = records.compactMap { record -> Candidate? in
+        return records.compactMap { record -> Candidate? in
             guard let emb = record.emb, state.speaker_of_emb.indices.contains(emb),
                   let text = record.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty,
                   record.start >= 0, record.end <= Double(samples) / Double(sampleRate),
                   (3...10).contains(record.end - record.start) else { return nil }
 
-            let proposed = name(record.speaker)
             let talk = name(record.talk)
+            let proposed = live ? talk : name(record.speaker)
             let conflict = proposed != nil && talk != nil && proposed != talk
             let card = VoiceCard(session: session, start: record.start, end: record.end,
                                  title: title.isEmpty ? session.id : title,
-                                 proposed: proposed, choices: choices, text: text)
+                                 proposed: proposed, choices: choices, text: text, live: live)
             return Candidate(card: card, emb: emb, cluster: state.speaker_of_emb[emb],
                              priority: conflict ? 0 : proposed == nil ? 1 : 2)
         }
+    }
+
+    private static func select(_ candidates: [Candidate], live: Bool) -> [Candidate] {
         // Выбираем один отрывок на голос. Ответы отфильтруем позже, чтобы очередь не пополнялась.
         var seen = Set<Int>()
-        let ordered = candidates.sorted { ($0.priority, $0.card.start) < ($1.priority, $1.card.start) }
+        let ordered = candidates.sorted {
+            if live { return $0.card.start > $1.card.start }
+            return ($0.priority, $0.card.start) < ($1.priority, $1.card.start)
+        }
         return Array(ordered.filter { seen.insert($0.cluster).inserted }.prefix(3))
     }
 
@@ -147,16 +156,23 @@ public enum VoiceReview {
         let items: [Candidate]
         var decisions: [Decision]
 
-        init(_ session: SessionDir) throws {
+        init(_ session: SessionDir, live: Bool) throws {
             let attributes = try FileManager.default.attributesOfItem(atPath: session.url.path)
             guard attributes[.type] as? FileAttributeType == .typeDirectory else { throw Failure.unavailable }
             let meta: Meta = try read(session.metaURL)
             guard meta.id == session.id else { throw Failure.unavailable }
             let state: State = try read(session.stateURL)
-            guard state.status == "finalized" else { throw Failure.unavailable }
+            guard state.status == (live ? "recording" : "finalized") else { throw Failure.unavailable }
+            if live {
+                // STOP появляется раньше, чем воркер завершает обработку и меняет статус.
+                do {
+                    _ = try FileManager.default.attributesOfItem(atPath: session.stopURL.path)
+                    throw Failure.unavailable
+                } catch CocoaError.fileReadNoSuchFile {}
+            }
             let bytes = try fileSize(session.sysURL)
             guard bytes.isMultiple(of: 2) else { throw Failure.unavailable }
-            items = select(session, meta: meta, state: state, samples: bytes / 2)
+            items = candidates(session, meta: meta, state: state, samples: bytes / 2, live: live)
             do {
                 decisions = try read(reviewURL(session))
             } catch CocoaError.fileReadNoSuchFile {
@@ -165,24 +181,37 @@ public enum VoiceReview {
         }
 
         func current(_ card: VoiceCard) throws -> Candidate {
-            guard let item = items.first(where: { $0.card == card }) else { throw Failure.unavailable }
+            // При записи очередь и список участников растут, но показанная реплика остаётся доступна.
+            let item = card.live ? items.first {
+                $0.card.start == card.start && $0.card.end == card.end &&
+                $0.card.proposed == card.proposed && $0.card.text == card.text
+            } : select(items, live: false).first { $0.card == card }
+            guard let item else { throw Failure.unavailable }
             return item
         }
     }
 
     public static func cards(in session: SessionDir) -> [VoiceCard] {
-        guard let snapshot = try? Snapshot(session) else { return [] }
-        return snapshot.items.filter { item in
+        cards(in: session, live: false)
+    }
+
+    public static func liveCards(in session: SessionDir) -> [VoiceCard] {
+        cards(in: session, live: true)
+    }
+
+    private static func cards(in session: SessionDir, live: Bool) -> [VoiceCard] {
+        guard let snapshot = try? Snapshot(session, live: live) else { return [] }
+        return select(snapshot.items, live: live).filter { item in
             !snapshot.decisions.contains { $0.matches(item) }
         }.map(\.card)
     }
 
     public static func valid(_ card: VoiceCard) -> Bool {
-        (try? Snapshot(card.session).current(card)) != nil
+        (try? Snapshot(card.session, live: card.live).current(card)) != nil
     }
 
     public static func audio(_ card: VoiceCard) throws -> Data {
-        _ = try Snapshot(card.session).current(card)
+        _ = try Snapshot(card.session, live: card.live).current(card)
         let handle = try FileHandle(forReadingFrom: card.session.sysURL)
         defer { try? handle.close() }
         let start = Int((card.start * Double(sampleRate)).rounded())
@@ -221,7 +250,7 @@ public enum VoiceReview {
     private static func update(_ card: VoiceCard, answer: VoiceAnswer?) throws {
         writeLock.lock()
         defer { writeLock.unlock() }
-        var snapshot = try Snapshot(card.session)
+        var snapshot = try Snapshot(card.session, live: card.live)
         let item = try snapshot.current(card)
         if let answer {
             guard !snapshot.decisions.contains(where: { $0.matches(item) }) else { throw Failure.invalidAnswer }

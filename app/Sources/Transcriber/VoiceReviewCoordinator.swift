@@ -5,12 +5,20 @@ import TranscriberCore
 final class VoiceReviewCoordinator {
     // Give up after the same idle interval as the recording watchdog.
     private static let invitationLifetime = AppDelegate.silenceStopAfter
-    private let prompt = PromptPanel()
+    private let reminder = VoiceReminder()
+    var onNotice: (String?) -> Void = { _ in }
+    var onOffers: (Bool) -> Void = { _ in }
+
+    func install() {
+        reminder.onMute = { [weak self] in self?.muted = true }
+        reminder.install()
+    }
     private let review = VoiceReviewWindow()
     private let queue = DispatchQueue(label: "transcriber.voice-review", qos: .userInitiated)
     private var offer = VoiceOffer()
     private var request: UUID?
     private var waitingSince: Date?
+    private var lastStop: (session: SessionDir, date: Date)?
     var available: () -> Bool = { false }
     var onLoading: (Bool) -> Void = { _ in }
     static let muteKey = "muteVoiceReviewOffers"
@@ -19,23 +27,28 @@ final class VoiceReviewCoordinator {
         set {
             UserDefaults.standard.set(newValue, forKey: Self.muteKey)
             if newValue { cancelOffer() }
+            onOffers(!newValue)
         }
     }
 
     private func cancelOffer() {
         offer.cancel()
         waitingSince = nil
-        prompt.dismiss(animated: false)
+        reminder.cancel()
+        onNotice(nil)
     }
 
     func interrupt() {
         cancelOffer()
+        lastStop = nil
         request = nil
         onLoading(false)
         review.close()
     }
 
     func afterRecording(_ dir: SessionDir) {
+        interrupt()
+        lastStop = (dir, Date())
         guard !muted else { return }
         waitingSince = Date()
         offer.enqueue(dir)
@@ -71,37 +84,53 @@ final class VoiceReviewCoordinator {
     private var canOffer: Bool { available() && review.window == nil && request == nil }
 
     private func invite(_ dir: SessionDir) {
-        let spec = PromptPanel.Spec(symbol: "waveform.badge.magnifyingglass", tint: .systemIndigo,
-                                    title: "Проверить голоса?",
-                                    subtitle: "Послушай короткие фрагменты и уточни, кто говорил.",
-                                    primary: "Проверить", secondary: "Позже", timeout: PromptTimeouts.meeting)
-        prompt.show(spec, onPrimary: { [weak self] in
-            guard let self, self.canOffer else { return }
+        onNotice("Проверить голоса?")
+        reminder.post { [weak self] in
+            guard let self, self.canOffer, !self.muted else { return }
             self.open(session: dir)
-        }, onSecondary: {})
+        }
     }
 
-    func open(session: SessionDir? = nil) {
-        cancelOffer()
-        if let window = review.window {
-            NSApp.activate(ignoringOtherApps: true)
+    func open(session: SessionDir? = nil, live: Bool = false) {
+        guard !live || session != nil else { return }
+        if let window = review.window, !live {
+            NSApp.activate()
             window.makeKeyAndOrderFront(nil)
             return
         }
+        if live { review.close() }
         guard request == nil else { return }
+        // A click just after Stop should not open a different meeting or suppress the offer.
+        let pending = lastStop.flatMap {
+            Date().timeIntervalSince($0.date) < Self.invitationLifetime ? $0.session : nil
+        }
+        let target = session ?? pending
         let token = UUID()
         request = token
         onLoading(true)
         queue.async { [weak self] in
-            let cards = session.map { VoiceReview.cards(in: $0) } ?? Self.recent(in: AppPaths.sessions)
+            let processing = !live && target.map(Self.isProcessing) == true
+            let cards = processing ? [] : target.map {
+                live ? VoiceReview.liveCards(in: $0) : VoiceReview.cards(in: $0)
+            } ?? Self.recent(in: AppPaths.sessions)
             DispatchQueue.main.async {
                 guard let self, self.request == token else { return }
                 self.request = nil
                 self.onLoading(false)
+                if processing {
+                    self.onNotice("Идёт обработка встречи")
+                    return
+                }
+                self.cancelOffer()
+                self.lastStop = nil
                 if !cards.isEmpty { self.review.show(cards) }
-                else { Self.emptyNotice() }
+                else { self.onNotice(live ? "Пока нет новых реплик" : "Нет голосов для проверки") }
             }
         }
+    }
+
+    static func isProcessing(_ dir: SessionDir) -> Bool {
+        !dir.isPrivate() && dir.status() != "finalized"
     }
 
     static func recent(in root: URL) -> [VoiceCard] {
@@ -118,14 +147,5 @@ final class VoiceReviewCoordinator {
             if !cards.isEmpty { return cards }
         }
         return []
-    }
-
-    static func emptyNotice() {
-        let alert = NSAlert()
-        alert.messageText = "Нет голосов для проверки"
-        alert.informativeText = "Нужна завершённая неприватная встреча с сохранённым звуком и подходящими репликами. Уже проверенные карточки больше не показываются."
-        alert.addButton(withTitle: "Понятно")
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
     }
 }

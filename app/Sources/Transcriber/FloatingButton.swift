@@ -13,10 +13,11 @@ final class FloatingButton {
     /// was when the session started.
     private var startedAt: Date?
     private var title: String?
-    /// The recording is private: the meeting window then offers no agent.
+    /// У приватной записи нет вопросов агенту и проверки голосов.
     private var isPrivate = false
 
     var onOpenNote: (() -> Void)? { didSet { transcript.onOpenNote = onOpenNote } }
+    var onReview: (() -> Void)? { didSet { transcript.onReview = reviewAction } }
     var onStop: (() -> Void)? { didSet { transcript.onStop = onStop } }
     var onHide: (() -> Void)? { didSet { transcript.onHide = onHide } }
 
@@ -26,11 +27,13 @@ final class FloatingButton {
               session: SessionDir? = nil) {
         self.title = title
         self.startedAt = startedAt
+        let recordingChanged = self.session != session || self.isPrivate != isPrivate
         self.isPrivate = isPrivate
         if session != self.session, transcript.session != nil, transcript.session != session {
             transcript.reset()   // a new recording without an idle in between: never show the old one
         }
         self.session = session
+        if recordingChanged { transcript.onReview = reviewAction }
         if let panel, let view = panel.contentView as? DotView {
             view.isPrivate = isPrivate
             return
@@ -67,10 +70,25 @@ final class FloatingButton {
         startedAt = nil
         title = nil
         session = nil
+        transcript.onReview = nil
+    }
+
+    private var reviewAction: (() -> Void)? {
+        Self.reviewAction(for: session, private: isPrivate, handler: onReview)
+    }
+
+    static func reviewAction(for session: SessionDir?, private isPrivate: Bool,
+                             handler: (() -> Void)?) -> (() -> Void)? {
+        guard let session, let handler, !isPrivate, !session.isPrivate() else { return nil }
+        return {
+            // Запись могли сделать приватной, пока открыто меню или окно текста.
+            guard !session.isPrivate() else { return }
+            handler()
+        }
     }
 
     private func toggleTranscript() {
-        if transcript.isVisible {
+        if transcript.isForeground {
             transcript.close()
             return
         }
@@ -91,12 +109,14 @@ final class FloatingButton {
         }
         menu.addItem(.separator())
         let showText: (() -> Void)? = session == nil ? nil : { [weak self] in self?.toggleTranscript() }
-        let actions: [(String, Selector, (() -> Void)?)] = [
-            (transcript.isVisible ? "Скрыть текст" : "Показать текст", #selector(Actions.showText), showText),
+        let review = reviewAction
+        var actions: [(String, Selector, (() -> Void)?)] = [
+            (transcript.isForeground ? "Скрыть текст" : "Показать текст", #selector(Actions.showText), showText),
             ("Открыть заметку", #selector(Actions.openNote), onOpenNote),
-            ("Остановить запись", #selector(Actions.stop), onStop),
         ]
-        let target = Actions(showText: showText, openNote: onOpenNote, stop: onStop, hide: onHide)
+        if let review { actions.append(("Проверить голоса…", #selector(Actions.review), review)) }
+        actions.append(("Остановить запись", #selector(Actions.stop), onStop))
+        let target = Actions(showText: showText, openNote: onOpenNote, review: review, stop: onStop, hide: onHide)
         for (title, selector, block) in actions {
             let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
             item.target = target
@@ -125,16 +145,20 @@ final class FloatingButton {
     private final class Actions: NSObject {
         private let showTextBlock: (() -> Void)?
         private let openNoteBlock: (() -> Void)?
+        private let reviewBlock: (() -> Void)?
         private let stopBlock: (() -> Void)?
         private let hideBlock: (() -> Void)?
-        init(showText: (() -> Void)?, openNote: (() -> Void)?, stop: (() -> Void)?, hide: (() -> Void)?) {
+        init(showText: (() -> Void)?, openNote: (() -> Void)?, review: (() -> Void)?,
+             stop: (() -> Void)?, hide: (() -> Void)?) {
             showTextBlock = showText
             openNoteBlock = openNote
+            reviewBlock = review
             stopBlock = stop
             hideBlock = hide
         }
         @objc func showText() { showTextBlock?() }
         @objc func openNote() { openNoteBlock?() }
+        @objc func review() { reviewBlock?() }
         @objc func stop() { stopBlock?() }
         @objc func hide() { hideBlock?() }
     }
