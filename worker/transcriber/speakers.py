@@ -55,7 +55,7 @@ class OnlineClusterer:
     def n_speakers(self) -> int:
         return len(self.sums)
 
-    def assign(self, emb: np.ndarray) -> int:
+    def assign(self, emb: np.ndarray, *, changed: bool = False) -> int:
         raw = np.asarray(emb, dtype=np.float32)
         if not np.all(np.isfinite(raw)) or float(np.linalg.norm(raw)) == 0.0:
             return self.last
@@ -63,6 +63,8 @@ class OnlineClusterer:
         if self.sums:
             sims = [float(np.dot(e, _unit(s))) for s in self.sums]
             sims = [s if np.isfinite(s) else -1.0 for s in sims]
+            if changed:
+                sims[self.last] = -np.inf
             best = int(np.argmax(sims))
             if sims[best] >= self.similarity:
                 self.sums[best] = self.sums[best] + e
@@ -82,7 +84,7 @@ def _relabel(labels: list[int]) -> list[int]:
 
 
 def absorb_small_clusters(labels: list[int], embeddings, min_size: int = 2,
-                          min_similarity: float = 0.1) -> list[int]:
+                          min_similarity: float = 0.1, protected: set[int] | None = None) -> list[int]:
     """Merge clusters below ``min_size`` into the nearest normal-sized one by centroid cosine.
 
     Single-utterance clusters are almost always whisper junk or a badly cut segment, not a person:
@@ -105,7 +107,7 @@ def absorb_small_clusters(labels: list[int], embeddings, min_size: int = 2,
                  for l in counts}
     mapping: dict[int, int] = {}
     for l in counts:
-        if counts[l] >= min_size:
+        if counts[l] >= min_size or (protected and l in protected):
             mapping[l] = l
             continue
         sims = [(float(np.dot(centroids[l], centroids[b])), b) for b in big]

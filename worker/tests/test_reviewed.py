@@ -395,3 +395,61 @@ def test_mixed_resegmentation_excludes_confirmed_and_stored_clips_but_not_touchi
     assert speakers(cfg, meeting(cfg)) == ["Speaker 1"] * 5
     review(a, decision(1), decision(0, "mixed", None, start=1, end=4))
     assert speakers(cfg, meeting(cfg)) == ["Лера"] * 5
+
+
+def test_unsafe_interval_excludes_overlapping_sys_but_not_touching_or_mic(cfg):
+    from transcriber.cli import learn
+    from transcriber.reviewed import uncertain_indices
+
+    s = meeting(cfg, "a", 1)
+    s.state.records[1].voice_uncertain = True
+    s.state.records.extend([Rec("sys", 6., 12., None, "Speaker 1", None, voice_uncertain=True),
+                            Rec("mic", 12., 20., "я", "Me", 0, voice_uncertain=True)])
+    s.state.records.reverse()
+    s.save_state()
+    data = json.loads((s.dir / "state.json").read_text())
+    assert [r.get("voice_uncertain") for r in data["records"]] == [True, True, None, None, None, True, None]
+    loaded = Session.load(s.dir).state
+    assert uncertain_indices(loaded) == {1, 2}
+    assert learn(cfg, s.meta.id, {"Speaker 1": "Лера"}) == [("Лера", "Speaker 1", 3)]
+
+
+def test_unsafe_evidence_keeps_explicit_answers_without_teaching_future_meetings(cfg):
+    from transcriber.reviewed import reviewed_voices
+
+    cfg.voice_min_samples = 1
+    prior = meeting(cfg, "prior", 1)
+    prior.state.records[0].voice_uncertain = True
+    prior.state.records.append(Rec("sys", 6., 8., None, "Speaker 1", None, voice_uncertain=True))
+    prior.save_state()
+    review(prior, decision(0), decision(1), decision(2, "mixed", None))
+    answers, _, _ = reviewed_voices(cfg, prior.meta.id, prior.state, VoiceLibrary(cfg.voices_dir))
+    assert answers[0].name == answers[1].name == "Лера"
+    assert answers[2].mixed
+    assert speakers(cfg, meeting(cfg)) == ["Speaker 1"] * 5
+    review(prior, decision(0), decision(1), decision(2, "mixed", None), decision(3))
+    assert speakers(cfg, meeting(cfg)) == ["Лера"] * 5
+
+
+def test_unsafe_previously_reviewed_sample_cannot_teach_from_same_stored_source(cfg):
+    prior = meeting(cfg, "prior", 1)
+    prior.state.records[0].voice_uncertain = True
+    prior.save_state()
+    review(prior, decision(0))
+    lib = VoiceLibrary(cfg.voices_dir)
+    lib.add("Лера", [[1., 0.]], "prior:talk")
+    before = lib.path_of("Лера").read_bytes()
+    assert speakers(cfg, meeting(cfg)) == ["Speaker 1"] * 5
+    assert lib.path_of("Лера").read_bytes() == before
+    lib.add("Лера", [[1., 0.]], "other:talk")
+    assert speakers(cfg, meeting(cfg)) == ["Лера"] * 5
+
+
+def test_verified_turn_round_trip_keeps_legacy_schema_sparse(cfg):
+    s = meeting(cfg)
+    s.state.records[1].turn_start = True
+    s.save_state()
+    rows = json.loads((s.dir / "state.json").read_text())["records"]
+    assert [r.get("turn_start") for r in rows] == [None, True, None, None, None]
+    assert [r.turn_start for r in Session.load(s.dir).state.records] == [False, True, False, False, False]
+    assert Rec("sys", 0, 1, "слово", "Speaker 1", 0, None, None, True).possible_mix

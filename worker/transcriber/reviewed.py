@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import math
 import re
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from copy import copy
 from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import accumulate
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -35,6 +37,7 @@ _CONTESTED = Answer(None, None)
 _MIXED = Answer(None, None, mixed=True, overlaps_mix=True)
 _OVERLAP = Answer(None, None, overlaps_mix=True)
 MIXED_LABEL = "Несколько голосов"
+UNCERTAIN_LABEL = "Голос не определён"
 Blocked = dict[str, list[list[float]]]
 
 
@@ -42,7 +45,7 @@ def _name(value) -> str | None:
     if not isinstance(value, str):
         return None
     value = value.strip()
-    if not value or not value.isprintable() or value in ("Me", MIXED_LABEL) or re.fullmatch(r"Speaker\s+\d+", value):
+    if not value or not value.isprintable() or value in ("Me", MIXED_LABEL, UNCERTAIN_LABEL) or re.fullmatch(r"Speaker\s+\d+", value):
         return None
     return value
 
@@ -127,6 +130,29 @@ def _match(st: State, answers: dict) -> dict[int, Answer]:
     return matches
 
 
+def uncertain_indices(st: State) -> set[int]:
+    """Неразделённая речь исключает образцы на всей пересекающейся дорожке sys.
+
+    У короткой перебивки может не быть собственного отпечатка. Сравниваем
+    полуоткрытые интервалы, граница без общего звука безопасна.
+    """
+    unsafe = [r for r in st.records if r.channel == "sys" and r.voice_uncertain]
+    if not unsafe:
+        return set()
+    excluded = {r.emb for r in unsafe if type(r.emb) is int and r.emb >= 0}
+    spans = sorted((r.start, r.end) for r in unsafe if _interval(r.start, r.end))
+    starts = [start for start, _ in spans]
+    # Для всех отрезков, начавшихся до конца реплики, нужен только самый поздний конец.
+    ends = list(accumulate((end for _, end in spans), max))
+    for r in st.records:
+        if r.channel != "sys" or type(r.emb) is not int or r.emb < 0 or not _interval(r.start, r.end):
+            continue
+        n = bisect_left(starts, r.end)
+        if n and ends[n - 1] > r.start:
+            excluded.add(r.emb)
+    return excluded
+
+
 def mixed_indices(directory: Path, st: State) -> set[int]:
     """Отдельная команда learn тоже обязана исключить смешанные реплики."""
     meta = _public_meta(directory)
@@ -136,12 +162,14 @@ def mixed_indices(directory: Path, st: State) -> set[int]:
     return {i for i, answer in matches.items() if answer.overlaps_mix}
 
 
-def _block(blocked: Blocked, session_id: str, st: State, matches: dict[int, Answer]) -> None:
-    for i, answer in matches.items():
-        if answer.overlaps_mix:
+def _block(blocked: Blocked, session_id: str, st: State, matches: dict[int, Answer]) -> set[int]:
+    excluded = uncertain_indices(st) | {i for i, answer in matches.items() if answer.overlaps_mix}
+    for i in excluded:
+        if i < len(st.embeddings):
             vector = unit(st.embeddings[i])
             if vector is not None:
                 blocked.setdefault(session_id, []).append(list(vector))
+    return excluded
 
 
 def without_mixed(lib: VoiceLibrary, blocked: Blocked) -> VoiceLibrary:
@@ -199,10 +227,10 @@ def _samples(directory: Path, current: Meta, dim: int, min_embed_s: float,
             return {}
         st.embeddings, _ = load_embeddings(path)
     matches = _match(st, answers)
-    _block(blocked, meta.id, st, matches)
+    unsafe = _block(blocked, meta.id, st, matches)
     samples = defaultdict(list)
     for r in st.records:
-        if r.channel != "sys" or type(r.emb) is not int or r.emb not in matches:
+        if r.channel != "sys" or type(r.emb) is not int or r.emb not in matches or r.emb in unsafe:
             continue
         name = matches[r.emb].name
         vector = st.embeddings[r.emb]

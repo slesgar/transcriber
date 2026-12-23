@@ -352,3 +352,33 @@ extension VoiceReviewTests {
         #expect(VoiceReview.cards(in: session).isEmpty)
     }
 }
+
+extension VoiceReviewTests {
+    @Test func unresolvedSpeechDoesNotBecomeACardOrHideCleanAlternative() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        var unsafe = utterance(4, 1, "Лира", talk: "Миро")
+        unsafe["voice_uncertain"] = true
+        let clean = utterance(0, 0, "Лира")
+        let overlap = utterance(7, 2, "Рута")
+        let adjacent = utterance(8, 3, "Миро")
+        var microphone = utterance(1, 0, "Me", channel: "mic")
+        microphone["voice_uncertain"] = true
+        try state([overlap, adjacent, microphone, unsafe, clean])
+        let cards = VoiceReview.cards(in: session)
+        #expect(cards.map(\.start) == [0, 8])
+        try state([unsafe])
+        #expect(VoiceReview.cards(in: session).isEmpty)
+    }
+
+    @Test func uncertaintyInvalidatesLiveCardEvenWithoutAnEmbeddingOfItsOwn() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let known = utterance(0, 0, "Speaker 1", talk: "Миро")
+        try state([known], status: "recording")
+        let card = try #require(VoiceReview.liveCards(in: session).first)
+        var noise = utterance(3, nil, "Me", duration: 1, text: nil)
+        noise["voice_uncertain"] = true
+        try state([known, noise], status: "recording")
+        expectClosed(card)
+        #expect(!FileManager.default.fileExists(atPath: reviews.path))
+    }
+}

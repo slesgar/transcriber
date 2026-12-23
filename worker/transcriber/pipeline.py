@@ -15,10 +15,13 @@ from .echo import drop_repeated_residue, is_acoustic_residue, is_echo, is_residu
 from .owner import ME, learn_owner, owner_mature, relabel_mic
 from .pcm import PcmReader, read_range
 from .quality import junk_reason, prompt_vocabulary, strip_leak_prefix
-from .reviewed import MIXED_LABEL, Blocked, reviewed_voices, without_mixed
+from .reviewed import (MIXED_LABEL, UNCERTAIN_LABEL, Blocked, reviewed_voices,
+                       uncertain_indices, without_mixed)
 from .session import Rec, Session, State
 from .speakers import OnlineClusterer, absorb_small_clusters, label, recluster, speaker_index, split_by_names
-from .talk import MIN_SHARE, Span, TalkFile, is_bot, is_room, is_shared, possible_mix, span_share, speaker_for_span
+from .talk import (MIN_SHARE, Span, TalkFile, is_bot, is_room, is_shared, possible_mix,
+                   span_share, speaker_for_span)
+from .turns import Turn, simultaneous, turns
 from .vad import Segmenter
 from .agent_qa import write_agent_qa_safely
 from .vault import ensure_stub, update_stub_participants, write_raw
@@ -198,7 +201,21 @@ def recluster_embeddings(cfg: Config, st: State) -> list[int]:
     if len(keep) < 2:
         keep = list(range(len(st.embeddings)))
     embs = [st.embeddings[i] for i in keep]
-    labels = absorb_small_clusters(recluster(np.asarray(embs, dtype=np.float32), cfg.speaker_similarity), embs)
+    labels = recluster(np.asarray(embs, dtype=np.float32), cfg.speaker_similarity)
+    # Одиночная реплика между двумя другими голосами может быть реальной перебивкой.
+    # Сохраняем обе стороны подтверждённой границы при поглощении малых кластеров.
+    changed = {r.emb for r in st.records if r.channel == "sys" and r.turn_start}
+    # При агломерации усреднённый отпечаток длинной части может оказаться
+    # близок соседу, хотя непосредственно на стыке голоса разные.
+    separate = {}
+    first_free = max(labels) + 1
+    for i in range(1, len(keep)):
+        if keep[i] in changed and labels[i] == labels[i-1]:
+            key = (labels[i], st.speaker_of_emb[keep[i]])
+            labels[i] = separate.setdefault(key, first_free + len(separate))
+    protected = {labels[j] for i in range(1, len(keep)) if keep[i] in changed and labels[i-1] != labels[i]
+                 for j in (i-1, i)}
+    labels = absorb_small_clusters(labels, embs, protected=protected)
     known = dict(zip(keep, labels))
     out: list[int] = []
     last = labels[0]
@@ -240,6 +257,14 @@ def drop_repeated_mic_residue(cfg: Config, st: State) -> int:
     return len(dropped)
 
 
+def _check_tile(rec: Rec, previous: Rec | None) -> None:
+    # При уверенной смене голоса одна и та же подсветка не может доказать
+    # имя обоих собеседников. Не учим по ней ни одну сторону автоматически.
+    if rec.turn_start and previous and rec.talk and rec.talk == previous.talk:
+        rec.talk = None
+        rec.possible_mix = previous.possible_mix = True
+
+
 def _without_embeddings(st: State, exclude: set[int]) -> State:
     """Временный набор для сопоставления или обучения. Исходные индексы остаются на диске."""
     if not exclude:
@@ -271,11 +296,6 @@ def recluster_records(cfg: Config, st: State, library: VoiceLibrary | None = Non
     """
     lib: VoiceLibrary | None = None
     answers, blocked = {}, {}
-    if not private:
-        lib = library if library is not None else VoiceLibrary(cfg.voices_dir, cfg.voice_match_similarity)
-        matching = lib
-        if library is None and session_id:
-            answers, matching, blocked = reviewed_voices(cfg, session_id, st, lib)
     spans: list[Span] = [] if private else list(timeline or [])
     if spans:
         # пересчитываем по всей ленте: во время записи хвост talk.jsonl ещё не был дописан
@@ -284,7 +304,19 @@ def recluster_records(cfg: Config, st: State, library: VoiceLibrary | None = Non
                 r.talk = speaker_for_span(spans, r.start, r.end, MIN_SHARE,
                                           cfg.talk_room_patterns, cfg.talk_bot_patterns, cfg.talk_shared_names)
                 r.possible_mix = possible_mix(activity or spans, r.start, r.end, cfg.talk_bot_patterns)
-    excluded = {i for i, answer in answers.items() if answer.overlaps_mix}
+                if cfg.speaker_turns and activity:
+                    r.voice_uncertain |= simultaneous(activity, r.start, r.end, cfg)
+    previous = None
+    for r in st.records:
+        if r.channel == "sys":
+            _check_tile(r, previous)
+            previous = r
+    if not private:
+        lib = library if library is not None else VoiceLibrary(cfg.voices_dir, cfg.voice_match_similarity)
+        matching = lib
+        if library is None and session_id:
+            answers, matching, blocked = reviewed_voices(cfg, session_id, st, lib)
+    excluded = uncertain_indices(st) | {i for i, answer in answers.items() if answer.overlaps_mix}
     clean = _without_embeddings(st, excluded)
     if len(clean.embeddings) >= 2:
         clean.speaker_of_emb = recluster_embeddings(cfg, clean)
@@ -304,7 +336,7 @@ def recluster_records(cfg: Config, st: State, library: VoiceLibrary | None = Non
                 names[cluster] = name
         # Человек проверил только одну реплику. При конфликте не учим весь спорный кластер.
         for emb, answer in answers.items():
-            if answer.overlaps_mix:
+            if emb in excluded:
                 continue
             cluster = st.speaker_of_emb[emb]
             if cluster in votes and answer.conflicts(votes[cluster][0]):
@@ -331,9 +363,18 @@ def recluster_records(cfg: Config, st: State, library: VoiceLibrary | None = Non
     first_emb = next((r for r in sys_recs if r.emb is not None and r.emb not in excluded), None)
     # короткая реплика до первой опознанной наследует её метку, а не «Speaker 1» вслепую
     last = speaker_of(first_emb.emb) if first_emb is not None else label(0)
+    previous_speaker = None
     for r in sys_recs:
-        if r.emb in excluded:
-            r.speaker = MIXED_LABEL if answers[r.emb].mixed else last
+        if r.emb in excluded or r.voice_uncertain:
+            answer = answers.get(r.emb)
+            if answer and answer.mixed:
+                r.speaker = MIXED_LABEL
+            elif answer and answer.name:
+                r.speaker = answer.name
+            elif r.voice_uncertain:
+                r.speaker = UNCERTAIN_LABEL
+            else:
+                r.speaker = last
             continue
         if r.emb is not None:
             r.speaker = speaker_of(r.emb)
@@ -345,6 +386,8 @@ def recluster_records(cfg: Config, st: State, library: VoiceLibrary | None = Non
         if r.talk and r.talk != r.speaker and spans and \
                 span_share(spans, r.start, r.end, r.talk) >= TALK_RECORD_KEEP:
             r.speaker = r.talk
+        if r.turn_start and r.emb is not None and r.speaker == previous_speaker:
+            r.speaker = last = label(st.speaker_of_emb[r.emb])
         # Правка последней, чтобы короткая реплика соседа не унаследовала её.
         if r.emb in answers:
             answer = answers[r.emb]
@@ -352,6 +395,7 @@ def recluster_records(cfg: Config, st: State, library: VoiceLibrary | None = Non
                 r.speaker = answer.name
             elif answer.rejected == r.speaker:
                 r.speaker = label(st.speaker_of_emb[r.emb])
+        previous_speaker = r.speaker
 
 
 Asr = Callable[[np.ndarray, str], list[Segment]]
@@ -488,9 +532,10 @@ class Pipeline:
             return self.prompt
         return f"{self.prompt} {tail[-CARRY_MAX:]}".strip()
 
-    def _transcribe(self, block: Block, prompt: str) -> list[Segment] | None:
+    def _transcribe(self, block: Block, prompt: str, timed: bool = False) -> list[Segment] | None:
         try:
-            return self.asr(block.audio, prompt)
+            recognize = getattr(self.asr, "timed", self.asr) if timed else self.asr
+            return recognize(block.audio, prompt)
         except Exception as e:  # noqa: BLE001 — any model failure becomes a marker in the transcript
             msg = f"asr failed at {self._sec(block.start):.1f}-{self._sec(block.end):.1f}: {e!r}"
             log.warning(msg)
@@ -500,7 +545,7 @@ class Pipeline:
     def _reason(self, text: str | None) -> str | None:
         return junk_reason(text, self.prompt_words, self.cfg.language) if text else None
 
-    def _retry_leaky_block(self, block: Block, segments: list[Segment], prompt: str) -> list[Segment]:
+    def _retry_leaky_block(self, block: Block, segments: list[Segment], prompt: str, timed: bool = False) -> list[Segment]:
         """Если промпт пересказан в половине сегментов и больше — блок переспрашиваем целиком без промпта.
 
         Под пересказом обычно живая речь, а решать посегментно нельзя: без промпта модель
@@ -513,20 +558,21 @@ class Pipeline:
             return segments
         log.info("retry without prompt %.1f-%.1f: %s", self._sec(block.start), self._sec(block.end),
                  segments[0].text[:60])
-        retry = self._transcribe(block, "")
+        retry = self._transcribe(block, "", timed)
         return retry if retry is not None else segments
 
     def _handle_block(self, ch: str, block: Block) -> None:
         if ch == "sys":
             self.talk.refresh()     # файл растёт вместе со встречей: перед блоком перечитываем
         prompt = self._prompt_for(ch)
-        segments = self._transcribe(block, prompt)
+        timed = ch == "sys" and self.cfg.speaker_turns
+        segments = self._transcribe(block, prompt, timed)
         if segments is None:
             self._place(ch, Rec(channel=ch, start=self._sec(block.start), end=self._sec(block.end),
                                 text=None, speaker="Me", emb=None), block, None)
             return
         kept: list[str] = []
-        for seg in self._retry_leaky_block(block, segments, prompt):
+        for seg in self._retry_leaky_block(block, segments, prompt, timed):
             start = block.map_to_original(seg.start)
             end = max(start, block.map_to_original(seg.end))
             text = strip_leak_prefix(seg.text)   # приставка-утечка срезается, речь под ней остаётся
@@ -537,6 +583,24 @@ class Pipeline:
                 text = ""
             else:
                 kept.append(text)
+            if timed and text:
+                # Качество и контекст проверяем по фразе целиком. После удаления
+                # префикса старые смещения букв применять уже нельзя.
+                aligned = seg if text == seg.text else Segment(seg.start, seg.end, text)
+                activity = [] if self.s.meta.private else self.talk.activity
+                try:
+                    parts = turns(self.cfg, block, aligned, self.embed, activity)
+                except Exception as exc:
+                    log.warning("speaker turn analysis failed: %s", type(exc).__name__)
+                    parts = [Turn(aligned, uncertain=True)]
+                for part in parts:
+                    piece = part.segment
+                    a = block.map_to_original(piece.start)
+                    b = max(a, block.map_to_original(piece.end))
+                    rec = Rec(ch, a, b, piece.text, "Me", voice_uncertain=part.uncertain,
+                              turn_start=part.changed)
+                    self._place(ch, rec, block, piece)
+                continue
             rec = Rec(channel=ch, start=start, end=end, text=text, speaker="Me", emb=None)
             if ch == "mic" and self.aec is not None:
                 rec.kept = self._kept(block, seg, start, end)
@@ -562,10 +626,16 @@ class Pipeline:
         rec.talk = self.talk_name(rec.start, rec.end)
         if not self.s.meta.private:
             rec.possible_mix = possible_mix(self.talk.activity, rec.start, rec.end, self.cfg.talk_bot_patterns)
-        audio = self._segment_audio(block, seg) if seg is not None else np.zeros(0, dtype=np.float32)
+        if rec.turn_start:
+            _check_tile(rec, next((r for r in reversed(st.records) if r.channel == "sys"), None))
+        if rec.voice_uncertain:
+            rec.speaker = UNCERTAIN_LABEL
+            st.records.append(rec)
+            return
+        audio = self._segment_audio(block, seg) if seg is not None and rec.text else np.zeros(0, dtype=np.float32)
         if len(audio) >= int(self.cfg.min_embed_s * self.cfg.sample_rate):
             emb = self.embed(audio)
-            idx = self.clusterer.assign(emb)
+            idx = self.clusterer.assign(emb, changed=rec.turn_start)
             st.embeddings.append([float(x) for x in emb])
             st.speaker_of_emb.append(idx)
             rec.emb = len(st.embeddings) - 1

@@ -153,3 +153,93 @@ def test_transcriber_without_cache_limit_never_touches_mlx(monkeypatch):
 
 def test_prompt_names_the_configured_owner():
     assert build_prompt(["Светлана"], [], include_participants=True, owner="Анна Петрова").startswith("Анна Петрова, Светлана.")
+
+
+def test_word_alignment_uses_offsets_in_the_exact_cleaned_text(monkeypatch):
+    import numpy as np
+    from transcriber.asr import Word
+
+    line = _seg("  «Да»,  да!  Дальше — тест-драйв. ", 0., 3.)
+    line["words"] = [
+        {"word": " «Да»,", "start": 0., "end": .3},
+        {"word": " да!", "start": .4, "end": .8},
+        {"word": " Дальше", "start": 1., "end": 1.4},
+        {"word": " —", "start": 1.4, "end": 1.4},
+        {"word": " тест", "start": 1.8, "end": 2.},
+        {"word": "-", "start": 2., "end": 2.},
+        {"word": "драйв.", "start": 2., "end": 3.},
+    ]
+    t, fake = _transcriber(monkeypatch, {"segments": [line]})
+    audio = np.zeros(48000)
+    segment, = t.timed(audio, "подсказка")
+    assert fake.kwargs["word_timestamps"] is True
+    assert fake.kwargs["initial_prompt"] == "подсказка"
+    assert segment.text == "«Да», да! Дальше — тест-драйв."
+    assert segment.words == (Word(0., .3, 0), Word(.4, .8, 6), Word(1., 1.4, 10), Word(1.8, 3., 19))
+    assert t(audio) == [Segment(0., 3., segment.text)]
+    assert not fake.kwargs.get("word_timestamps")
+
+
+def test_timed_refuses_to_guess_when_words_are_corrupt_or_cleaning_removed_text(monkeypatch):
+    import numpy as np
+
+    first = {"word": " a", "start": 0., "end": .5}
+    last = {"word": " b", "start": .5, "end": 1.}
+    for words in (None, [None], [first], [first, dict(last, word=" c")],
+                  [first, dict(last, start=.3)], [first, dict(last, end=.5)],
+                  [first, dict(last, start=float("nan"))], [first, dict(last, end=1.1)],
+                  [first, dict(last, start=False)], [dict(first, word=1), last]):
+        line = dict(_seg(" a b"), words=words)
+        t, _ = _transcriber(monkeypatch, {"segments": [line]})
+        assert t.timed(np.zeros(16000)) == [Segment(0., 1., "a b")]
+    line = dict(_seg(" Продолжение следует. Да."), words=[
+        {"word": " Продолжение следует.", "start": 0., "end": .5},
+        {"word": " Да.", "start": .5, "end": 1.},
+    ])
+    t, _ = _transcriber(monkeypatch, {"segments": [line]})
+    assert t.timed(np.zeros(16000)) == [Segment(0., 1., "Да.")]
+
+
+def test_timed_falls_back_to_plain_asr_when_alignment_raises(monkeypatch):
+    import numpy as np
+
+    t, fake = _transcriber(monkeypatch, {})
+    attempts = []
+
+    def run(audio, **kwargs):
+        attempts.append(kwargs)
+        if kwargs.get("word_timestamps"):
+            raise RuntimeError("alignment unavailable")
+        return {"segments": [_seg(" Да."), _seg(" Нет.", no_speech=.99)]}
+
+    fake.transcribe = run
+    assert t.timed(np.zeros(16000), "слово") == [Segment(0., 1., "Да.")]
+    assert len(attempts) == 2 and all(opts["initial_prompt"] == "слово" for opts in attempts)
+
+
+def test_timed_handles_mlx_numpy_scalars_and_nonspace_tokenization(monkeypatch):
+    import numpy as np
+    from transcriber.asr import Word
+
+    # MLX получает секунды делением массива индексов numpy, round сохраняет numpy.float64.
+    times = np.arange(4) / 2
+    words = [{"word": text, "start": round(times[i], 2), "end": round(times[i + 1], 2)}
+             for i, text in enumerate(["中文", "句。", " hello"])]
+    t, _ = _transcriber(monkeypatch, {"segments": [dict(_seg("中文句。 hello", end=1.5), words=words)]})
+    segment, = t.timed(np.zeros(24000))
+    assert segment.words == (Word(0., 1., 0), Word(1., 1.5, 5))
+    assert all(type(w.start) is float and type(w.end) is float for w in segment.words)
+
+
+def test_timed_accepts_single_precision_decimal_boundaries_but_not_real_overruns(monkeypatch):
+    import numpy as np
+    from transcriber.asr import Word
+
+    line = dict(_seg(" Первое. Второе.", start=.7, end=1.1), words=[
+        {"word": " Первое.", "start": np.float32(.7), "end": np.float32(.9)},
+        {"word": " Второе.", "start": .9, "end": np.float32(1.1)},
+    ])
+    t, _ = _transcriber(monkeypatch, {"segments": [line]})
+    assert t.timed(np.zeros(20000))[0].words == (Word(.7, .9, 0), Word(.9, 1.1, 8))
+    line["words"][1]["end"] = np.float32(1.101)
+    assert t.timed(np.zeros(20000))[0].words == ()

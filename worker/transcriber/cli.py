@@ -73,7 +73,7 @@ from .daemon import Daemon
 from .echo import is_acoustic_residue, is_echo, is_residue
 from .firstrun import Answers, ask, init_data_dir
 from .models import Models, load_models
-from .reviewed import mixed_indices
+from .reviewed import mixed_indices, uncertain_indices
 from .pipeline import Pipeline, drop_repeated_mic_residue, recluster_records
 from .quality import junk_reason, prompt_vocabulary, strip_leak_prefix
 from .speakers import label
@@ -330,7 +330,7 @@ def learn(cfg: Config, session_id: str, mapping: dict[str, str]) -> list[tuple[s
     if session.meta.private:
         raise ValueError(f"{session_id}: сессия приватная — голоса из неё в библиотеку не берём")
     st = session.state
-    excluded = mixed_indices(session.dir, st)
+    excluded = mixed_indices(session.dir, st) | uncertain_indices(st)
     known = sorted({label(c) for c in st.speaker_of_emb} | set(st.speaker_names.values()))
     plan: list[tuple[str, str, list[list[float]]]] = []
     for text, name in mapping.items():

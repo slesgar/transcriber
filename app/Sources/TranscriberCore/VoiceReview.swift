@@ -64,7 +64,7 @@ public enum VoiceReview {
         let start, end: Double
         let speaker: String
         let text, talk: String?
-        let possible_mix: Bool?
+        let possible_mix, voice_uncertain: Bool?
         let emb: Int?
     }
 
@@ -93,14 +93,35 @@ public enum VoiceReview {
 
     private static func name(_ raw: String?) -> String? {
         guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !value.isEmpty, value != "Me", value != "Несколько голосов",
+              !value.isEmpty, value != "Me", value != "Несколько голосов", value != "Голос не определён",
               value.range(of: #"^Speaker\s+\d+$"#, options: .regularExpression) == nil else { return nil }
         return value
     }
 
+    // Короткая перебивка может не иметь своего отпечатка. Убираем также
+    // пересекающиеся карточки, оставляя реплики с общей границей.
+    private static func uncertainIndices(_ records: [Record]) -> Set<Int> {
+        let unsafe = records.filter { $0.channel == "sys" && $0.voice_uncertain == true }
+        guard !unsafe.isEmpty else { return [] }
+        var excluded = Set(unsafe.compactMap(\.emb))
+        let spans = unsafe.filter { $0.end > $0.start }.sorted { $0.start < $1.start }
+        var i = 0
+        for row in records.sorted(by: { $0.start < $1.start }) {
+            guard row.channel == "sys", let emb = row.emb else { continue }
+            while i < spans.count && spans[i].end <= row.start { i += 1 }
+            if i == spans.count { break }
+            if spans[i].start < row.end { excluded.insert(emb) }
+        }
+        return excluded
+    }
+
     private static func candidates(_ session: SessionDir, meta: Meta, state: State,
                                    samples: Int, live: Bool) -> [Candidate] {
-        let records = state.records.filter { $0.channel == "sys" && $0.speaker != "Me" }
+        let excluded = uncertainIndices(state.records)
+        let records = state.records.filter {
+            $0.channel == "sys" && $0.speaker != "Me" && $0.voice_uncertain != true &&
+            !excluded.contains($0.emb ?? -1)
+        }
         let names = (meta.participants ?? []) + records.flatMap { [$0.speaker, $0.talk] }.compactMap { $0 }
         let choices = Set(names.compactMap(name)).sorted()
         let title = meta.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

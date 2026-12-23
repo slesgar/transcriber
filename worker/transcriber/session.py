@@ -43,6 +43,8 @@ class Rec:
     kept: float | None = None  # доля энергии микрофона, оставленная подавителем эха; None — не считали
     talk: str | None = None    # имя из плиток Толка на этот отрезок; None — Толк молчит или это переговорка
     possible_mix: bool = False  # несколько активных плиток за реплику, подсказка для проверки
+    voice_uncertain: bool = False  # в отрывке нельзя выделить один голос для обучения
+    turn_start: bool = False       # перед этой репликой подтверждена смена голоса
 
     @classmethod
     def from_dict(cls, d: dict) -> "Rec":
@@ -128,12 +130,13 @@ class Session:
             payload = asdict(st)
         finally:
             st.embeddings, st.mic_embeddings = sys_embs, mic_embs
-        # У старых записей поля нет. Записываем только предупреждения,
+        # У старых записей этих полей нет. Записываем только активные признаки,
         # чтобы размер часто переписываемого state.json не рос на каждой реплике.
         for group in ("records", "pending_mic"):
             for row in payload[group]:
-                if not row["possible_mix"]:
-                    del row["possible_mix"]
+                for flag in ("possible_mix", "voice_uncertain", "turn_start"):
+                    if not row[flag]:
+                        del row[flag]
         save_embeddings(self.dir / EMBEDDINGS_FILE, sys_embs, mic_embs)
         atomic_write_text(self.dir / "state.json", json.dumps(payload, ensure_ascii=False, indent=1))
 

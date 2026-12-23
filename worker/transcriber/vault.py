@@ -84,7 +84,7 @@ def render_raw(meta: Meta, records: list[Rec], n_speakers: int, status_text: str
     front = [] if meta.private else [
         "---", "type: raw", "source: local", f"source_date: {date}", "projects: []", "tags: [raw]", "---", ""]
     mark = [PRIVATE_HEADER, ""] if meta.private else []
-    mixed = any(r.channel == "sys" and r.speaker == MIXED_LABEL for r in records)
+    mixed = any(r.channel == "sys" and (r.speaker == MIXED_LABEL or r.voice_uncertain) for r in records)
     lines = [
         *front,
         f"# {title} — {meta.started_at.strftime('%Y-%m-%d %H:%M')}", "",
